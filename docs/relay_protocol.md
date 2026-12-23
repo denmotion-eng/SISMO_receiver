@@ -1,6 +1,7 @@
 # Relay protocol (v1)
 
-Status: **approved v1** (step R2, decisions by Denis 2026-12-23; RP-3 and RP-5 with changes).
+Status: **approved v1** (step R2, decisions by Denis 2026-12-23; RP-3 and RP-5 with changes;
+RP-9 to RP-11 added the same day).
 Implementation starts in step R4. The decisions **RP-n** are listed in section 10. The clock
 details (section 7) are designed in R6 with node step 9.
 
@@ -140,13 +141,12 @@ comes back with its own `addr` (**RP-3**).
   | `SET_IDENTITY` | Renumber: every node would get the same `node_id` |
   | `SESS_READ` | One download at a time (section 4.4) |
 
-- Allowed: `REC_START_ALL`, `REC_STOP`, `REC_STATUS`, `GET_TIME`, `SET_PREVIEW`, and the read-only
-  commands (`GET_*`, `SELF_TEST`, `SESS_LIST`).
-- **To confirm (Denis):** the list of allowed commands is closed, so a command added to the node
-  protocol later is refused to 0xFF until this section allows it. Commands in neither list
-  above are refused to 0xFF for now: `REC_START`, `SESS_READ_ABORT`, `SET_RATE`, `SET_RANGE`,
-  `REBOOT`, and any ID the receiver does not know. `SET_RATE` and `SET_RANGE` could be allowed
-  (same settings on every node), `REBOOT` too.
+- Allowed: `REC_START_ALL`, `REC_STOP`, `REC_STATUS`, `GET_TIME`, `SET_PREVIEW`, `SET_RATE`,
+  `SET_RANGE` (the same settings on every node), and the read-only commands (`GET_*`,
+  `SELF_TEST`, `SESS_LIST`).
+- The list of allowed commands is closed: anything else to 0xFF is refused, today `REC_START`,
+  `SESS_READ_ABORT` and `REBOOT`, and any ID the receiver does not know. A command added to the
+  node protocol later is refused to 0xFF until this section allows it.
 - The host learns how many responses to expect from `R_GET_STATUS` or the `R_NODE_STATE` events.
   With no node ready the receiver answers once, with `addr` 0xFF and `NO_NODE`.
 
@@ -183,7 +183,7 @@ within 5 s gets the stored response and is not run again.
 | 0x82 | `R_SCAN` | u16 `duration_s` (0 = stop) | — |
 | 0x83 | `R_GET_NODES` | — | u8 `count`, u8 `node_id` × `count` |
 | 0x84 | `R_SET_NODES` | u8 `count` (0–8), u8 `node_id` × `count` | — |
-| 0x85 | `R_SET_TIME` | i64 `utc_us`, u8 `mode` (0 step, 1 correction sample) | i32 `offset_us`, u8 `applied` |
+| 0x85 | `R_SET_TIME` | i64 `utc_us`, u8 `mode` (0 step to GPS, 1 GPS sample, 2 host clock) | i32 `offset_us`, u8 `applied` |
 | 0x86 | `R_GET_TIME` | — | see below |
 | 0x8E | `R_REBOOT` | — | — |
 | 0x8F | `R_ENTER_UF2` | — | — |
@@ -234,8 +234,18 @@ For the bench and for setting up the node list; the receiver does not need it to
 **`R_GET_NODES` / `R_SET_NODES`**: the list of `node_id`s the receiver connects to, kept in
 settings (section 6). An empty list means any SISMO node with a `node_id` from 1 to 254.
 
-**`R_SET_TIME`, `R_GET_TIME`**: section 7. `R_GET_TIME` response: i64 `now_us`, u8 `clock_state`
-(0 not set, 1 locking, 2 locked, 3 holding), u32 `ms_since_set`, i32 `last_offset_us`.
+**`R_SET_TIME`, `R_GET_TIME`**: section 7. `R_GET_TIME` response:
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| i64 | `now_us` | Receiver clock |
+| u8 | `clock_state` | 0 not set, 1 locking, 2 locked, 3 holding, 4 free-running |
+| u8 | `time_source` | 0 none, 1 GPS, 2 host clock |
+| u8 | `hold_flags` | Bit 0 a node is recording, bit 1 GPS lost, bit 2 out of tolerance |
+| u32 | `ms_since_gps` | Since the last valid GPS sample; 0xFFFFFFFF = none since boot |
+| i32 | `last_offset_us` | Offset of the last sample, receiver minus GPS |
+| i32 | `max_offset_us` | Largest offset (by magnitude, with its sign) since holding or free-running began; 0 otherwise |
+| i32 | `rate_ppb` | Rate correction now applied to the crystal, in parts per billion |
 
 **`R_ENTER_UF2`**: reboots into the UF2 bootloader, as a double-tap on reset does, so the ZUBoard
 or the PC can update the receiver without touching it (**RP-6**). The Adafruit bootloader enters
@@ -277,9 +287,27 @@ numbers in the node handoff §11 are starting values.
 receiver clock from GPS time. Between corrections the clock runs on the nRF52840's crystals;
 their real accuracy is measured in R6, not assumed.
 
-**GPS only.** The host sends the first `R_SET_TIME` only once GPS reports a valid UTC time, never
-from the ZUBoard's system clock. The receiver cannot check where a time comes from: this is a
-rule for the host.
+**Time source.** The receiver records where its time came from, and reports it (`time_source`
+in `R_GET_TIME`):
+
+| `time_source` | Name | Set by | UTC |
+| --- | --- | --- | --- |
+| 0 | none | Not set since boot | — |
+| 1 | GPS | `R_SET_TIME` modes 0 and 1, sent only once GPS reports a valid UTC time | GPS-exact, within the USB delay |
+| 2 | host clock | `R_SET_TIME` mode 2: the host's own clock, for running **without GPS** | As good as the host's clock |
+
+- The host never sends its own clock as GPS time (modes 0 and 1); the receiver cannot check
+  where a time comes from, so this is a rule for the host.
+- **Without GPS (mode 2) is a permanent mode, not a bench trick** (**RP-9**): on the
+  bench, and in the field when GPS gives no valid time (dead antenna, parking garage). The host
+  chooses it, for example when GPS has no valid time after a timeout, or when told to. Sync
+  between the nodes works exactly as with GPS, because the nodes follow the receiver's clock
+  whatever its source; only the absolute UTC is approximate, and the backend marks the session
+  so.
+- The mode lasts until the host leaves it: GPS samples arriving meanwhile are measured (their
+  offset is reported) but never switch the source on their own. The host moves to GPS with a
+  step (mode 0), allowed only while no node records. It lasts until the receiver reboots, like
+  any clock setting.
 
 **The receiver clock is tuned like a PLL, before recording** (as the node clock in the node
 handoff §11: acquire, lock, track). The host sends GPS time samples; the receiver fits its offset
@@ -289,39 +317,71 @@ cannot oscillate.
 | `clock_state` | Name | When | GPS samples | Beacons |
 | --- | --- | --- | --- | --- |
 | 0 | not set | No `R_SET_TIME` since boot | — | None |
-| 1 | locking | First samples: offset and rate being fitted (acquire), then a slow loop until the error stays small (lock) | Applied; steps allowed | None (proposal, below) |
-| 2 | locked | Error and rate estimate stable | Applied, as slew only | Sent to every ready node |
-| 3 | holding | A node is recording | Measured, **not applied**: the rate is held | Sent |
+| 1 | locking | GPS: offset and rate being fitted (acquire), then a slow loop until the error stays small (lock) | Applied; steps allowed | None until the first lock |
+| 2 | locked | GPS: error and rate estimate stable | Applied, as slew only | Sent to every ready node |
+| 3 | holding | GPS was locked, and corrections are not applied now: `hold_flags` says why (below) | Measured, **not applied**: the clock runs unchanged at its last fitted rate | Sent |
+| 4 | free-running | Host clock (mode 2): never corrected, until the host steps to GPS (mode 0) | Measured, never applied | Sent, from the moment it is set |
 
-- **Beacons start at the first lock** (proposal, to confirm in R6), so the nodes never follow a
-  clock that is still being tuned. Until then a `REC_START_ALL` with a future start time gets
-  `NOT_SYNCED` from each node, as the node protocol already says.
+- **Beacons start at the first lock** with GPS, or at once with the host clock (nothing to
+  tune), so the nodes never follow a clock that is still being tuned. Until then a
+  `REC_START_ALL` with a future start time gets `NOT_SYNCED` from each node, as the node protocol
+  already says.
 - **Once beacons have started, only slew** changes the receiver clock, so the time the nodes
-  follow never jumps (RD-4 amendment).
-- **While any node is recording, the receiver stops taking corrections from GPS** and holds its
-  rate, so two loops (receiver on GPS, nodes on the receiver) never run on top of each other. The
-  nodes keep tracking the receiver's beacons. When no node records any more, the receiver goes
-  back to locked and applies the GPS samples again, by slew.
+  follow never jumps (RD-4 amendment). The exception is a step while no node records (below).
 - **"Recording"** counts states 1 (recording) and 2 (waiting for `start_at_us`) of the node's
   `REC_STATUS`. The receiver learns it from the `REC_START`, `REC_START_ALL` and `REC_STOP`
   responses it forwards, and from `REC_STATUS` requests of its own (on connect and every few
   seconds), which also catch a session that ends by its `duration_s`. A node that disconnects
   while recording most likely keeps recording to flash: it still counts as recording until it
   reconnects and reports otherwise.
-- Proposal, to decide in R6: holding also when GPS samples stop coming (GPS lost), with a
-  timeout; the clock then runs at its last fitted rate.
 
-**`R_SET_TIME`**: `utc_us` is the GPS time when the receiver gets the frame. The response gives
+**Holding** (`clock_state` 3). The clock runs on unchanged, at its last fitted rate; beacons go
+on, so the nodes see nothing change. `hold_flags` gives the reasons, any number at a time:
+
+| Bit | Reason | Starts | Ends |
+| --- | --- | --- | --- |
+| 0 | A node is recording | A node reports recording | No node records any more |
+| 1 | GPS lost | No valid GPS sample for `T_gps` (starting value 5 s; the backend sends one sample a second) | A valid sample again |
+| 2 | Out of tolerance | Filtered offset from GPS above `E_max` (starting value 1 ms, the sync target) for `N` samples in a row (starting value 5), so one late sample (USB delay) never counts | Back under `E_max`, or corrected after the recording |
+
+- **Bit 0, recording:** the receiver stops taking corrections from GPS and holds its rate, so two
+  loops (receiver on GPS, nodes on the receiver) never run on top of each other.
+- **Bit 1, GPS lost:** the clock follows on unchanged. GPS lost before the first lock: the clock
+  stays in locking with no beacons, and the host may switch to the host clock (mode 2).
+- **Bit 2, out of tolerance:** GPS and the receiver disagree by more than the sync target: the
+  crystal drifted further than expected, or GPS jumped (bad fix, leap second). This is the
+  **loss of lock**. While recording nothing is corrected (bit 0 wins); the flag only says the
+  session's UTC is off by more than `E_max`. With no node recording the receiver does not hold:
+  it goes back to locking at once and corrects (slew, or a step if too far).
+- **Leaving holding**, once no bit is set: back to locked, catching up by slew. If the offset is
+  too large for the slew limit, a step (with the nodes told to drop their sync, below), allowed
+  because no node records.
+- `T_gps`, `E_max`, `N` and the slew limit are starting values, set in R6 from measurements.
+
+**Knowing afterwards how far the clock was from GPS.** While holding or free-running, every GPS
+sample is still measured: the `R_SET_TIME` response gives `offset_us` with `applied` = 0, and
+`R_GET_TIME` keeps the largest offset of the current hold. The backend logs every response with
+the session (GPS time, `offset_us`, `applied`). Afterwards:
+
+- the session shows, as a curve, how far the nodes' time base (the receiver clock) was from UTC
+  during the whole recording, and whether it ever went out of tolerance;
+- if lining up the vibration data with the GPS track ever needs better than that, the PC tool
+  corrects the node timestamps by that curve, offline; across a GPS gap it interpolates between
+  the offsets measured before and after (the crystal drifts slowly and smoothly);
+- a session recorded on the host clock gets the same curve from the moment GPS returns, so its
+  UTC can be fixed afterwards too;
+- node-to-node alignment needs none of this: all nodes follow the same receiver clock.
+
+**`R_SET_TIME`**: `utc_us` is the time when the receiver gets the frame. The response gives
 `offset_us`, the receiver clock minus `utc_us` before any change, and `applied` (1 if the sample
 or step was used, 0 if only measured).
 
 | `mode` | Allowed | Refused |
 | --- | --- | --- |
-| 0, step | Before beacons start (not set, locking). Again once beacons run, but only while no node is recording: the receiver then tells the nodes to drop their sync and start over, and goes back to locking | While any node is recording: status `RECORDING` (0x04) |
-| 1, correction sample | Always. Applied in locking and locked; measured only in holding (`applied` = 0) | — |
+| 0, step to GPS time | Before beacons start. Once beacons run, only while no node records: the receiver tells the nodes to drop their sync and start over, and goes to locking | While any node records: status `RECORDING` (0x04) |
+| 1, GPS correction sample | Always. Applied in locking and locked; measured only in holding and free-running (`applied` = 0). Free-running stays free-running: GPS samples never switch the source on their own | — |
+| 2, set from the host clock (no GPS) | When not set, or while no node records (nodes told to drop their sync if beacons run). Goes to free-running, `time_source` 2 | While any node records: status `RECORDING` |
 
-- In holding, the `offset_us` the receiver returns shows how far its clock drifts from GPS during
-  the recording, without correcting it: the backend can log it with the session.
 - The USB delay (about 1 ms, varying) does not matter for the sync between the nodes: they all
   follow the receiver's clock, whatever its offset from UTC. It only shifts the node data against
   the GPS track by about a millisecond, far below what the speed plot can show.
@@ -401,11 +461,18 @@ Also decided:
 - Duplicate `node_id`s are reported in `R_GET_STATUS` too, not only in `R_SCAN_RESULT`.
 - The relay port uses the node's CDC-ACM class copy (`sismo_cdc_acm.c`) from R4 (section 8).
 
-**Still to confirm:**
+- `SET_RATE` and `SET_RANGE` are allowed to 0xFF; the allowed list is closed (section 4.3).
+- When GPS is lost, the receiver clock follows on unchanged at its last fitted rate (section 7,
+  holding).
 
-- Section 4.3: commands in neither 0xFF list (`REC_START`, `SESS_READ_ABORT`, `SET_RATE`,
-  `SET_RANGE`, `REBOOT`) are refused to 0xFF for now; the allowed list is closed.
-- Section 7: beacons start at the first lock; holding also when GPS samples stop. Both in R6.
+**Decided later the same day (Denis's requests, approved 2026-12-23):**
+
+| # | Question | Decision |
+| --- | --- | --- |
+| RP-9 | Running without GPS, on the bench and in the field | `R_SET_TIME` mode 2 sets the clock from the host's clock, `time_source` 2; the clock then free-runs, never corrected, and beacons start at once. Permanent mode, not bench-only. It stays until the host steps to GPS (mode 0, only while no node records); GPS samples meanwhile are measured, never applied |
+| RP-10 | What "loss of lock" is | Out of tolerance: the filtered offset from GPS above `E_max` (1 ms) for `N` (5) samples in a row. GPS lost: no valid sample for `T_gps` (5 s). Both hold the clock unchanged while a node records; with no node recording, out of tolerance re-locks at once. Starting values, set in R6 |
+| RP-11 | Knowing afterwards that the clock did not follow GPS during a recording | Every GPS sample is still measured while holding or free-running (`offset_us`, `applied` = 0) and the backend logs it with the session; `R_GET_TIME` reports `hold_flags`, `max_offset_us`, `time_source`. The PC tool can correct UTC offline from that curve |
+| — | When beacons start | At the first lock with GPS, at once with the host clock |
 
 **Node protocol change needed (to propose in SISMO_node, with node step 9):** a way for the
 receiver to tell the nodes to drop their sync after a step (proposal: a u8 `epoch` in

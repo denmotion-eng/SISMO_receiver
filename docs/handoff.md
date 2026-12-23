@@ -46,7 +46,7 @@ Windows PC as central (`tools/sismo_dl.py --ble`).
 | USB to host | USB CDC-ACM serial port, frames COBS-encoded with a 0x00 delimiter, as on the node. A one-byte envelope tells which node a frame is for or from (`node_id`, 0x00 the receiver, 0xFF every node), plus receiver-own commands (status, scan, node list, time, reboot, UF2 bootloader). Approved v1: `docs/relay_protocol.md`. A second CDC-ACM port carries the text log. The relay port uses the node's CDC-ACM class copy (`sismo_cdc_acm.c`). |
 | Live preview | Forward every `PREVIEW_*` event from every node to the host, with the node it came from. About 1.5 kB/s per node, 6 kB/s for 4. |
 | Download | Bulk download of a session from one node through the receiver (node measured 131–142 kB/s over BLE to a PC). Downloads go one node at a time; USB straight to the node stays the fast path (635–663 kB/s). |
-| Time | The receiver keeps the central clock for `SYNC_BEACON` (RD-4), in UTC µs, set by the ZUBoard from GPS only (first setting once GPS has a valid time, never the system clock). It is tuned like a PLL before recording (acquire, lock, track), takes only slew once beacons run, and holds its rate, ignoring GPS, while any node records (`docs/relay_protocol.md` section 7, RP-5). |
+| Time | The receiver keeps the central clock for `SYNC_BEACON` (RD-4), in UTC µs, set by the ZUBoard from GPS (first setting once GPS has a valid time; the system clock is never passed off as GPS). It is tuned like a PLL before recording (acquire, lock, track), takes only slew once beacons run, and holds its rate, ignoring GPS, while any node records or when GPS is lost (`docs/relay_protocol.md` section 7, RP-5). Without GPS, a labelled host-clock mode, bench and field (RP-9). Loss of lock and GPS loss defined (RP-10); the offset from GPS stays measured while holding, for the session log (RP-11). Thresholds set in R6. |
 | Time sync | Send `SYNC_BEACON` to each connected node (RD-4: about 1 ms between nodes after the node's filter; the node slews, never steps, RD-4 amendment). Measure the real GATT delay (node step 9). |
 | Start all | Send `REC_START_ALL` with the same session ID and a common future `start_at_us` to every connected node (protocol P-1). |
 | Security (later) | Bond with the nodes when node step 10 adds bonding with an accept list (RD-6). |
@@ -146,15 +146,11 @@ Closed 2026-12-23 by the relay protocol decisions (`docs/relay_protocol.md`
 section 10): USB envelope and receiver commands (RP-1 to RP-3, RP-6),
 `PREVIEW_FFT` to `spectrum` in the SISMO_web backend (RP-8), node list in
 settings (RP-4), time base from GPS through the ZUBoard (RP-5), log on a
-second USB port (RP-7).
+second USB port (RP-7), clock without GPS, loss of lock and offset logging
+(RP-9 to RP-11).
 
 Still open:
 
-- Commands to 0xFF that neither list in `docs/relay_protocol.md` 4.3 names
-  (`REC_START`, `SESS_READ_ABORT`, `SET_RATE`, `SET_RANGE`, `REBOOT`): refused
-  for now, to confirm.
-- Beacons start at the receiver's first lock, and holding when GPS samples
-  stop (R6).
 - Where the PC tool lives once two repos use it (stay in SISMO_node, or a
   shared tools repo).
 - USB VID/PID for production (deferred, same as the node).
