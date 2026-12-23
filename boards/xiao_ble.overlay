@@ -12,3 +12,11 @@
 		heartbeat-led = &led1;
 	};
 };
+
+/* Log port: the log thread starts 4 s after boot and writes its backlog
+ * at once (about 1.1 kB once a node is ready, R3). With the default
+ * 1024-byte TX FIFO the CDC-ACM class discarded the end of it. No flow
+ * control: with no terminal open, the log must drop, not block. */
+&board_cdc_acm_uart {
+	tx-fifo-size = <4096>;
+};

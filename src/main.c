@@ -2,9 +2,10 @@
  * @file    main.c
  * @brief   SISMO receiver firmware entry point.
  *
- * Step R1: skeleton. Logs over the USB CDC-ACM console (board_cdc_acm_uart)
- * and blinks the heartbeat LED. One "alive" line every
- * CONFIG_SISMO_STATUS_PERIOD_S seconds.
+ * Logs over the USB CDC-ACM console (board_cdc_acm_uart) and blinks the
+ * heartbeat LED (step R1). BLE central of one SISMO node (step R3,
+ * central.c). One status line every CONFIG_SISMO_STATUS_PERIOD_S seconds,
+ * with the link and its event counters.
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -16,9 +17,28 @@
 
 #include <app_version.h>
 
+#include "central.h"
 #include "heartbeat.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
+
+static void prv_status_log(void)
+{
+    central_stats_t s;
+
+    central_get_stats(&s);
+    if (!s.ready)
+    {
+        LOG_INF("alive, uptime %u s, no node ready (%u connections so far)",
+                (uint32_t)(k_uptime_get() / 1000), s.connects);
+        return;
+    }
+    LOG_INF("alive, uptime %u s, node %u: %u responses, preview %u events "
+            "%u B (%u lost), bulk %u events %u B, %u bad frames",
+            (uint32_t)(k_uptime_get() / 1000), (uint32_t)s.node_id,
+            s.responses, s.preview_events, s.preview_bytes, s.preview_gaps,
+            s.bulk_events, s.bulk_bytes, s.bad_frames);
+}
 
 /** Main loop ticks between two status lines. */
 #define MAIN_STATUS_EVERY_TICKS \
@@ -45,6 +65,12 @@ int main(void)
         led_ok = false;
     }
 
+    rc = central_init();
+    if (rc != 0)
+    {
+        LOG_ERR("BLE central init failed (%d)", rc);
+    }
+
     for (;;)
     {
         if (led_ok)
@@ -61,8 +87,7 @@ int main(void)
         if (ticks >= MAIN_STATUS_EVERY_TICKS)
         {
             ticks = 0U;
-            LOG_INF("alive, uptime %u s",
-                    (uint32_t)(k_uptime_get() / 1000));
+            prv_status_log();
         }
 
         next_ms += (int64_t)CONFIG_SISMO_HEARTBEAT_TICK_MS;

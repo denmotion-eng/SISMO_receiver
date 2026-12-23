@@ -4,7 +4,8 @@ Firmware for the SISMO receiver: a Seeed XIAO nRF52840 plugged into the ZUBoard 
 the Bluetooth LE central of the 4 SISMO sensor nodes and relays their commands, live preview and
 downloads to the ZUBoard or a PC.
 
-Status: step R1 (skeleton: USB log, heartbeat LED, host tests). Plan in
+Status: step R3 (BLE central of one node: connect, link set-up, GET_VERSION, preview counted,
+reconnect). Relay protocol approved: [docs/relay_protocol.md](docs/relay_protocol.md). Plan in
 [docs/handoff.md](docs/handoff.md).
 
 - Node firmware and protocol: [SISMO_node](https://github.com/denmotion-eng/SISMO_node).

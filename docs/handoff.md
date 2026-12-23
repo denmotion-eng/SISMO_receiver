@@ -1,7 +1,7 @@
 # Handoff — SISMO receiver firmware (XIAO nRF52840)
 
 **Status: approved by Denis (2026-12-23). R1 done (`bbff55e`); R2 done, relay protocol
-approved v1 (`docs/relay_protocol.md`). Next: R3.**
+approved v1 (`docs/relay_protocol.md`); R3 done (BLE central, one node). Next: R4.**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
@@ -100,6 +100,14 @@ Steps are numbered R1… so they are not confused with the node's steps.
    length, MTU 498, discover the service, subscribe to Response, Preview and
    Bulk, send `GET_VERSION` and print the answer. Reconnect after a node reset.
    Report the connection interval, PHY and MTU actually obtained.
+   **Measured (2026-12-23, DK node at about 1 m):** 2M PHY both ways, data
+   length 251 B, ATT MTU 498, connection interval 30 ms (15–30 ms offered;
+   the node's own 15–30 ms request keeps it at 30 ms). Found to ready in
+   about 1.1 s, `GET_VERSION` 60 ms later. After a node power cycle: loss
+   seen at the 4 s supervision timeout, ready again 1.2 s later. FFT preview
+   1.40 kB/s (4.8 events/s), 0 lost in 1,023 events. RSSI −38 to −46 dBm.
+   Build: flash 212,384 B, RAM 57,660 B. The receiver asks for 2M PHY only
+   if the ready link is not on it (both sides asking collided: HCI 0x3A).
 4. **R4 — USB relay, host-tested parser.** The envelope parser and COBS on
    `native_sim`, then commands from the PC through the receiver to the node,
    preview events forwarded, a bulk download through the receiver.

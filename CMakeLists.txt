@@ -6,10 +6,16 @@ project(sismo_receiver LANGUAGES C)
 
 target_include_directories(app PRIVATE
     src/common
+    src/protocol
+    src/central
 )
 
 target_sources(app PRIVATE
     src/main.c
     src/common/heartbeat.c
     src/common/heartbeat_pattern.c
+    src/protocol/proto_frame.c
+    src/protocol/node_version.c
+    src/central/node_name.c
+    src/central/central.c
 )
