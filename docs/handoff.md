@@ -1,0 +1,148 @@
+# Handoff — SISMO receiver firmware (XIAO nRF52840)
+
+**Status: draft for Denis's review (2026-12-23). No code before approval.**
+
+Handoff for Claude Code in VS Code. Read this file fully before writing any code.
+Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
+protocol (`docs/protocol.md`), review decisions RD-1 to RD-7
+(`docs/review_2026-12-20.md`) and handoff are the reference for everything the
+receiver talks to.
+Living spec (French, source of truth for decisions): "Spec — Plateforme ZUBoard :
+Vibrations (Phase 1) et Sonar (Phase 2)", https://claude.ai/artifact/FpecySwMNStNasRP8cnCbr,
+section "Étape B — 4 capteurs sans fil".
+
+## 1. Context
+
+SISMO measures vibrations on a Hyundai Ioniq 5 to find which wheel is out of
+balance. Four sensor nodes (nRF5340), one near each wheel, record full-rate
+accelerometer data to flash and send a live preview over Bluetooth LE.
+
+The **receiver** is a Seeed XIAO nRF52840 plugged into the ZUBoard over USB-C.
+It is the BLE central of the 4 nodes and the bridge between them and the
+ZUBoard (SISMO_web backend, repo `C:\git\SISMO_web`) or a PC.
+
+It is needed now for node step 9 (time sync): the node handoff says time sync
+starts "only after a central exists". So far the node was tested with the
+Windows PC as central (`tools/sismo_dl.py --ble`).
+
+## 2. Hardware
+
+| Item | Choice | Notes |
+| --- | --- | --- |
+| Board | Seeed XIAO nRF52840 (DigiKey 1597-102010448-ND, not the Sense) | Zephyr board `xiao_ble` (NCS v3.4.3, `zephyr/boards/seeed/xiao_ble`). nRF52840: Cortex-M4F 64 MHz, 1 MB flash, 256 KB RAM, native USB. |
+| Onboard | RGB LED (`led0` red, `led1` green, `led2` blue), 2 MB QSPI flash (P25Q16H), reset button only (no user button) | |
+| Bootloader | Adafruit nRF52 UF2 bootloader with SoftDevice S140 v7, as shipped by Seeed | Board flash layout: application from 0x27000 (788 KB), settings 32 KB at 0xEC000, bootloader at 0xF4000. The build makes `zephyr.uf2`. |
+| Flashing | **UF2 by Denis:** double-tap reset, a USB drive appears, copy `build/.../zephyr.uf2` onto it | No onboard debugger. SWD through the DK's Debug out is possible later, but a full chip erase would wipe the UF2 bootloader. |
+| Link to host | USB-C to the ZUBoard (or the PC on the bench) | Enumerates today as COM8, VID 0x2886 / PID 0x8045 (Seeed factory firmware). |
+| Power | From USB | No battery. |
+
+## 3. Requirements
+
+| Area | Requirement |
+| --- | --- |
+| BLE central | Connect to up to **4 SISMO nodes** at once. Find them by the SISMO service UUID (`60160001-02fa-4f83-9fde-2e1481c4853a`) and their name `SISMO-<node_id>`. 2M PHY, data length 251, ATT MTU 498 (frames up to 495 bytes, as the node offers). Reconnect on its own after a link loss. |
+| Node protocol | Speak the node protocol as it is (`SISMO_node/docs/protocol.md`): requests on Command, responses on Response, events on Preview and Bulk. The receiver does not change the node protocol; a needed change is proposed in SISMO_node first. |
+| USB to host | USB CDC-ACM serial port, frames COBS-encoded with a 0x00 delimiter, as on the node. A small envelope tells which node a frame is for or from, plus receiver-own commands (status, scan, connect list, set time). Envelope proposed in `docs/relay_protocol.md` (step R2) before coding. |
+| Live preview | Forward every `PREVIEW_*` event from every node to the host, with the node it came from. About 1.5 kB/s per node, 6 kB/s for 4. |
+| Download | Bulk download of a session from one node through the receiver (node measured 131–142 kB/s over BLE to a PC). Downloads go one node at a time; USB straight to the node stays the fast path (635–663 kB/s). |
+| Time | The receiver keeps the central clock for `SYNC_BEACON` (RD-4): set from the host (ZUBoard time, from GPS, UTC µs), then free-running on the nRF52840 crystal between settings. |
+| Time sync | Send `SYNC_BEACON` to each connected node (RD-4: about 1 ms between nodes after the node's filter; the node slews, never steps, RD-4 amendment). Measure the real GATT delay (node step 9). |
+| Start all | Send `REC_START_ALL` with the same session ID and a common future `start_at_us` to every connected node (protocol P-1). |
+| Security (later) | Bond with the nodes when node step 10 adds bonding with an accept list (RD-6). |
+| Coding | Same as the node: BARR-C style plus a MISRA-inspired subset, fixed-width types, no dynamic allocation after init, every return code checked, pins in devicetree only. |
+| Tests | Zephyr ztest on `native_sim` for everything not tied to the radio or USB (envelope parser, COBS, beacon scheduling, node table). |
+
+## 4. Software stack and conventions
+
+- nRF Connect SDK **v3.4.3**, same as the node; board `xiao_ble`. The
+  nRF52840 has one core, so no sysbuild network-core image (sysbuild may
+  still be used for consistency).
+- Logging: the XIAO has no UART debugger, so the log goes over USB too
+  (second CDC-ACM port, or log frames in the relay protocol; decided in R1/R2).
+- Reuse from SISMO_node where it fits: frame CRC (CRC-16/CCITT-FALSE), COBS,
+  the PC tool (`tools/sismo_dl.py` gets a mode that goes through the
+  receiver). Copied code keeps a note of where it came from; shared code is
+  not split into a library before both repos need it.
+- Keep the PC tool in SISMO_node or move it to a shared place: open (§7).
+
+Suggested layout:
+
+```
+SISMO_receiver/
+  CMakeLists.txt  prj.conf  Kconfig
+  boards/xiao_ble.overlay
+  src/
+    main.c
+    central/       # scan, connect, GATT discovery, subscriptions, reconnect
+    relay/         # USB CDC-ACM, COBS, envelope, routing to and from nodes
+    timesync/      # central clock, beacon schedule, GATT delay measurement
+  tests/           # ztest suites for native_sim
+  docs/handoff.md  docs/relay_protocol.md
+  README.md
+```
+
+## 5. Plan (in order, one step at a time; stop and report after each)
+
+Steps are numbered R1… so they are not confused with the node's steps.
+
+1. **R1 — Toolchain and skeleton.** Build a minimal app for `xiao_ble`
+   (NCS v3.4.3), producing `zephyr.uf2`. Log over USB CDC-ACM, LED
+   heartbeat. Host test suite on `native_sim`. Denis flashes it over UF2.
+   Done when it enumerates, logs, and a host test passes. Record the RAM and
+   flash used.
+2. **R2 — Relay protocol design.** Write `docs/relay_protocol.md`: the USB
+   envelope (node slot or address, direction, receiver-own commands and
+   status codes), how preview events are tagged with their node, how a
+   download is routed, how the host sets the receiver clock. Show it to Denis
+   before implementing.
+3. **R3 — BLE central, one node.** Scan, connect to the DK node, 2M PHY, data
+   length, MTU 498, discover the service, subscribe to Response, Preview and
+   Bulk, send `GET_VERSION` and print the answer. Reconnect after a node reset.
+   Report the connection interval, PHY and MTU actually obtained.
+4. **R4 — USB relay, host-tested parser.** The envelope parser and COBS on
+   `native_sim`, then commands from the PC through the receiver to the node,
+   preview events forwarded, a bulk download through the receiver.
+   `sismo_dl.py` gets a mode for it. Measure the preview loss and the download
+   rate through the receiver.
+5. **R5 — Several nodes.** Up to 4 connections, a node table (slot, node ID,
+   wheel, link state), connection intervals chosen so 4 previews and one
+   download fit. With one DK, test reconnects and the table; test 4 nodes
+   when they exist (or with fake peripherals on spare boards).
+6. **R6 — Time sync, with node step 9.** Central clock set from the host;
+   `SYNC_BEACON` sent to each node; measure the real GATT delay. Proposed
+   measurement on the bench: a wire from a XIAO pin to a DK pin; the XIAO
+   toggles it when it queues a beacon, and the DK time-stamps the edge with
+   its hardware timer (GPIOTE → DPPI → TIMER, as for INT1) and compares it
+   with the beacon's arrival. Together with node step 9: the node's filter,
+   the slew, behaviour when beacons are missed (node handoff §11).
+7. **R7 — Start all.** `REC_START_ALL` with a common future start time to
+   every connected node; check on the logs downloaded afterwards that the
+   nodes started within the sync target.
+8. **R8 — Bonding, with node step 10 (RD-6).** LE Secure Connections bonding;
+   the receiver keeps its bonds in settings. Measure the reconnect time.
+
+## 6. Rules for working on this repo
+
+- Change code only when asked; propose design choices and wait for approval on
+  anything listed as open below.
+- Never hard-code pins: devicetree only.
+- Measure, don't assume: report real numbers (RAM and flash from the build,
+  throughput, loss, GATT delay).
+- Keep the spec in sync: at the end of each step, summarize what changed so
+  Denis can update the spec.
+- A change to the node protocol is proposed in SISMO_node, not made here.
+
+## 7. Open questions (do not decide alone)
+
+- USB envelope and receiver-own commands (step R2).
+- Where `PREVIEW_FFT` becomes a SISMO_web `spectrum` message: in the receiver
+  or in the SISMO_web backend (RD-1 follow-up). Proposal: in the backend, so
+  the receiver stays a plain relay.
+- Which nodes the receiver connects to: any SISMO node in range, or only
+  node IDs from a list kept in its settings (matters before bonding exists).
+- Who owns the time base: proposal, the ZUBoard sets the receiver clock from
+  GPS (UTC) and the receiver beacons it to the nodes.
+- Where the PC tool lives once two repos use it (stay in SISMO_node, or a
+  shared tools repo).
+- Log over a second USB serial port or inside the relay protocol (step R1/R2).
+- USB VID/PID for production (deferred, same as the node).
