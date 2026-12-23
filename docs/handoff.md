@@ -147,7 +147,7 @@ section 10): USB envelope and receiver commands (RP-1 to RP-3, RP-6),
 `PREVIEW_FFT` to `spectrum` in the SISMO_web backend (RP-8), node list in
 settings (RP-4), time base from GPS through the ZUBoard (RP-5), log on a
 second USB port (RP-7), clock without GPS, loss of lock and offset logging
-(RP-9 to RP-11).
+(RP-9 to RP-11), recording without any clock (RP-12).
 
 Still open:
 

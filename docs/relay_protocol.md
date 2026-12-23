@@ -1,7 +1,7 @@
 # Relay protocol (v1)
 
 Status: **approved v1** (step R2, decisions by Denis 2026-12-23; RP-3 and RP-5 with changes;
-RP-9 to RP-11 added the same day).
+RP-9 to RP-12 added the same day).
 Implementation starts in step R4. The decisions **RP-n** are listed in section 10. The clock
 details (section 7) are designed in R6 with node step 9.
 
@@ -309,6 +309,21 @@ in `R_GET_TIME`):
   step (mode 0), allowed only while no node records. It lasts until the receiver reboots, like
   any clock setting.
 
+**Without any clock: "grab" mode** (**RP-12**). The host never sends `R_SET_TIME`, so
+the receiver stays in `clock_state` 0 (not set) and sends no beacons. Each node records on its
+own clock:
+
+- `REC_START` to each node, or `REC_START_ALL` with `start_at_us` = 0 (start now) to 0xFF.
+  Neither needs a synced clock.
+- Block times are µs since that node's boot, with `TIME_SYNCED` clear (node log_format.md 3.3):
+  exact for one node's own timeline, but not comparable between nodes or with UTC.
+- Preview events and downloads work as usual, and the host can stamp each preview event with its
+  own clock when it arrives, if it needs a wall-clock time.
+- It is the default after boot. To get back to it after a clock was set, reboot the receiver
+  (`R_REBOOT`); the nodes then miss beacons and drop their sync after their own timeout (node
+  step 9).
+- Also works with no receiver at all: one node over USB, or with the PC as central.
+
 **The receiver clock is tuned like a PLL, before recording** (as the node clock in the node
 handoff §11: acquire, lock, track). The host sends GPS time samples; the receiver fits its offset
 and rate against them, so only tiny corrections remain once a recording runs, and the loop
@@ -473,6 +488,12 @@ Also decided:
 | RP-10 | What "loss of lock" is | Out of tolerance: the filtered offset from GPS above `E_max` (1 ms) for `N` (5) samples in a row. GPS lost: no valid sample for `T_gps` (5 s). Both hold the clock unchanged while a node records; with no node recording, out of tolerance re-locks at once. Starting values, set in R6 |
 | RP-11 | Knowing afterwards that the clock did not follow GPS during a recording | Every GPS sample is still measured while holding or free-running (`offset_us`, `applied` = 0) and the backend logs it with the session; `R_GET_TIME` reports `hold_flags`, `max_offset_us`, `time_source`. The PC tool can correct UTC offline from that curve |
 | — | When beacons start | At the first lock with GPS, at once with the host clock |
+
+**Decided (approved 2026-12-23):**
+
+| # | Question | Decision |
+| --- | --- | --- |
+| RP-12 | Recording without any clock ("grab" mode) | No `R_SET_TIME`: the receiver stays not set and sends no beacons; nodes record on their own clock (µs since boot, `TIME_SYNCED` clear). No new command; the default after boot, back to it by `R_REBOOT` |
 
 **Node protocol change needed (to propose in SISMO_node, with node step 9):** a way for the
 receiver to tell the nodes to drop their sync after a step (proposal: a u8 `epoch` in
