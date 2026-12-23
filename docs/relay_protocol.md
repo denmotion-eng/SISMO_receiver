@@ -1,7 +1,8 @@
-# Relay protocol (draft v1)
+# Relay protocol (v1)
 
-Status: **draft for Denis's review** (step R2, 2026-12-23). Nothing here is implemented yet.
-Proposals that need a decision are marked **RP-n** and listed in section 10.
+Status: **approved v1** (step R2, decisions by Denis 2026-12-23; RP-3 and RP-5 with changes).
+Implementation starts in step R4. The decisions **RP-n** are listed in section 10. The clock
+details (section 7) are designed in R6 with node step 9.
 
 This is the protocol between the host (the SISMO_web backend on the ZUBoard, or the PC tool) and
 the receiver, over the receiver's USB serial port. It carries the node protocol
@@ -83,7 +84,7 @@ higher, so the host can always tell who answered.
 | 0x20 | `NO_NODE` | A node address | No connected node has this `node_id` |
 | 0x21 | `NODE_LOST` | A node address | The link dropped after the request was sent and before the response came |
 | 0x22 | `RELAY_FULL` | A node address | No room to queue the request for that node; retry later |
-| 0x23 | `RELAY_REFUSED` | A node address | The host may not send this through the receiver: `SYNC_BEACON` (the receiver is the only beacon source, section 7), or a request over 64 bytes |
+| 0x23 | `RELAY_REFUSED` | A node address | The host may not send this through the receiver: `SYNC_BEACON` (the receiver is the only beacon source, section 7), a request over 64 bytes, or a command not allowed to every node at once (section 4.3) |
 | 0x24 | `DOWNLOAD_ACTIVE` | A node address | `SESS_READ` while another node is downloading through the receiver (section 4.4) |
 
 A response the receiver makes on a node's behalf carries that node's `addr` and the request's `id`
@@ -124,16 +125,30 @@ goes to the host with that node's `addr`, unchanged.
 
 ### 4.3 Every node at once: `addr` 0xFF
 
-The receiver sends the request to each connected node in turn, unchanged, and each node's
-response comes back with its own `addr` (**RP-3**).
+The receiver sends the request to each ready node in turn, unchanged, and each node's response
+comes back with its own `addr` (**RP-3**).
 
 - For `REC_START_ALL` (P-1): one frame from the host, the same session ID and `start_at_us` to
   every node, sent within a few connection events of each other.
-- Also handy for `REC_STOP`, `REC_STATUS`, `GET_TIME`, `SET_PREVIEW`.
+- **One frame must never erase, update or renumber every node at once.** These commands to 0xFF
+  are answered once, with `addr` 0xFF and `RELAY_REFUSED`, and nothing is sent to any node:
+
+  | Refused to 0xFF | Why |
+  | --- | --- |
+  | `SESS_ERASE`, `ERASE_ALL_PREPARE`, `ERASE_ALL_CONFIRM` | Erase |
+  | `ENTER_DFU` | Update |
+  | `SET_IDENTITY` | Renumber: every node would get the same `node_id` |
+  | `SESS_READ` | One download at a time (section 4.4) |
+
+- Allowed: `REC_START_ALL`, `REC_STOP`, `REC_STATUS`, `GET_TIME`, `SET_PREVIEW`, and the read-only
+  commands (`GET_*`, `SELF_TEST`, `SESS_LIST`).
+- **To confirm (Denis):** the list of allowed commands is closed, so a command added to the node
+  protocol later is refused to 0xFF until this section allows it. Commands in neither list
+  above are refused to 0xFF for now: `REC_START`, `SESS_READ_ABORT`, `SET_RATE`, `SET_RANGE`,
+  `REBOOT`, and any ID the receiver does not know. `SET_RATE` and `SET_RANGE` could be allowed
+  (same settings on every node), `REBOOT` too.
 - The host learns how many responses to expect from `R_GET_STATUS` or the `R_NODE_STATE` events.
-  With no node connected the receiver answers once, with `addr` 0xFF and `NO_NODE`.
-- Not dangerous for `ERASE_ALL_CONFIRM`: each node checks its own random nonce, so a broadcast
-  confirm fails with `BAD_CONFIRM` on every node.
+  With no node ready the receiver answers once, with `addr` 0xFF and `NO_NODE`.
 
 ### 4.4 Download
 
@@ -168,7 +183,7 @@ within 5 s gets the stored response and is not run again.
 | 0x82 | `R_SCAN` | u16 `duration_s` (0 = stop) | — |
 | 0x83 | `R_GET_NODES` | — | u8 `count`, u8 `node_id` × `count` |
 | 0x84 | `R_SET_NODES` | u8 `count` (0–8), u8 `node_id` × `count` | — |
-| 0x85 | `R_SET_TIME` | i64 `utc_us`, u8 `mode` (0 step, 1 slew) | i32 `offset_us` |
+| 0x85 | `R_SET_TIME` | i64 `utc_us`, u8 `mode` (0 step, 1 correction sample) | i32 `offset_us`, u8 `applied` |
 | 0x86 | `R_GET_TIME` | — | see below |
 | 0x8E | `R_REBOOT` | — | — |
 | 0x8F | `R_ENTER_UF2` | — | — |
@@ -178,7 +193,10 @@ within 5 s gets the stored response and is not run again.
 `max_nodes` (4). Same layout as the node's `GET_VERSION`, plus `max_nodes`.
 
 **`R_GET_STATUS`** response: u8 `clock_state` (as `R_GET_TIME`), u8 `scanning`, u8 `count`, then
-`count` node entries of 26 bytes, one per connected or connecting node:
+`count` node entries of 26 bytes, one per connected or connecting node, then u8 `dup_count` and
+`dup_count` duplicate entries of 8 bytes (below). At most 4 + 4 entries: 140 bytes.
+
+Node entry:
 
 | Type | Field | Notes |
 | --- | --- | --- |
@@ -196,6 +214,18 @@ within 5 s gets the stored response and is not run again.
 | u32 | `events_dropped` | Node events dropped in the receiver (USB too slow) |
 | u8 | reserved | 0 |
 
+Duplicate entry: a node seen advertising a `node_id` that a connected node already has, so it is
+not connected (section 6). Kept until the receiver reboots or the duplicate is not seen for 60 s.
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u8 | `node_id` | |
+| u8[6] | `bt_addr` | Of the node not connected |
+| u8 | `bt_addr_type` | |
+
+The receiver sees duplicates while it scans: on `R_SCAN`, and on its own while a listed node is
+missing (section 6). With all 4 slots ready and no `R_SCAN`, it does not scan and sees none.
+
 **`R_SCAN`**: scans for SISMO nodes (service UUID or name `SISMO*`) for `duration_s` seconds, while
 keeping its connections, and sends an `R_SCAN_RESULT` event for each node seen, once per scan.
 For the bench and for setting up the node list; the receiver does not need it to connect (section
@@ -205,7 +235,7 @@ For the bench and for setting up the node list; the receiver does not need it to
 settings (section 6). An empty list means any SISMO node with a `node_id` from 1 to 254.
 
 **`R_SET_TIME`, `R_GET_TIME`**: section 7. `R_GET_TIME` response: i64 `now_us`, u8 `clock_state`
-(0 not set, 1 set), u32 `ms_since_set`, i32 `last_offset_us`.
+(0 not set, 1 locking, 2 locked, 3 holding), u32 `ms_since_set`, i32 `last_offset_us`.
 
 **`R_ENTER_UF2`**: reboots into the UF2 bootloader, as a double-tap on reset does, so the ZUBoard
 or the PC can update the receiver without touching it (**RP-6**). The Adafruit bootloader enters
@@ -218,66 +248,113 @@ board in R4.
 | --- | --- | --- |
 | 0xF0 | `R_NODE_STATE` | u8 `node_id`, u8 `slot`, u8 `link_state` (0 down, 2 ready), u8 `reason` (HCI disconnect reason when down, else 0), u8 `wheel` |
 | 0xF1 | `R_SCAN_RESULT` | u8[6] `bt_addr`, u8 `bt_addr_type`, i8 `rssi_dbm`, u8 `node_id` (0 if the name is `SISMO`), u8 `flags` (bit 0 connected, bit 1 in the node list, bit 2 duplicate `node_id`), char[16] `name` |
-| 0xF2 | `R_LOG` | Only if the log goes in the relay protocol (RP-7): u8 `level`, then text |
 
 `seq` counts each event stream from 0 at boot, as for the node's events.
 
 ## 6. Which nodes the receiver connects to
 
-Proposal (**RP-4**, open question in handoff §7):
+Decided (**RP-4**, was an open question in handoff §7):
 
 - The receiver keeps a list of up to 8 `node_id`s in settings (`R_SET_NODES`). It connects to
   listed nodes only, up to 4 at a time, and reconnects to them on its own after a link loss.
 - **An empty list means any SISMO node** with a `node_id` from 1 to 254, the first 4 found. That
   is the bench default, and it changes nothing until a second SISMO set exists.
 - Nodes still at `node_id` 0 are reported by `R_SCAN` but never connected.
-- Two nodes with the same `node_id`: the receiver keeps the first and reports the second with the
-  duplicate flag in `R_SCAN_RESULT`.
+- Two nodes with the same `node_id`: the receiver keeps the first and reports the second in
+  `R_GET_STATUS` (duplicate entries) and, during an `R_SCAN`, with the duplicate flag in
+  `R_SCAN_RESULT`.
 - Once node step 10 adds bonding (RD-6), the bond replaces the name check; the list stays as the
   selection of which bonded nodes to use.
 
 ## 7. Clock and time beacon
 
-Interface only here; the method (beacon period, filtering, slew limits) is designed in R6 with
-node step 9.
+Decided (**RP-5**, with Denis's rules). This section fixes the interface and the rules; the
+method (beacon period, filter, thresholds, slew limits) is designed in R6 with node step 9. The
+numbers in the node handoff §11 are starting values.
 
-- **One time base:** UTC in µs, the same as the node's `central_time_us`, `start_at_us` and the
-  log's `t0_us`. SISMO_web works in GPS-derived UTC (contract.md), so the backend sets the
-  receiver clock from GPS time (**RP-5**).
-- **Free-running between settings** on the nRF52840's crystals; their real accuracy is measured
-  in R6, not assumed.
-- **`R_SET_TIME`**: `utc_us` is the time when the receiver gets the frame. The response's
-  `offset_us` is the receiver clock minus `utc_us`, before the change.
-  - mode 0 (step) sets the clock at once: for the first setting, before any recording.
-  - mode 1 (slew) moves the clock toward the new time gradually, so the time the nodes follow
-    never jumps (RD-4 amendment). For the backend's periodic corrections.
-  - The USB delay (about 1 ms, varying) does not matter for the sync between the nodes: they all
-    follow the receiver's clock, whatever its offset from UTC. It only shifts the node data
-    against the GPS track by about a millisecond, far below what the speed plot can show.
-- **No beacon before the clock is set.** The nodes stay unsynced, and a `REC_START_ALL` with a
-  future start time gets `NOT_SYNCED` from each node, as the node protocol already says.
-- After the clock is set, the receiver sends `SYNC_BEACON` to every ready node (period and
-  filtering in R6). The host may not send `SYNC_BEACON` itself (`RELAY_REFUSED`).
-- Possible later: the GNSS module's PPS output on a XIAO pin for a much more exact UTC (one wire
-  and a timer capture). Not needed for the 1 ms target between nodes.
+**Time base.** UTC in µs, the same as the node's `central_time_us`, `start_at_us` and the log's
+`t0_us`. SISMO_web works in GPS-derived UTC (contract.md), so the ZUBoard backend sets the
+receiver clock from GPS time. Between corrections the clock runs on the nRF52840's crystals;
+their real accuracy is measured in R6, not assumed.
+
+**GPS only.** The host sends the first `R_SET_TIME` only once GPS reports a valid UTC time, never
+from the ZUBoard's system clock. The receiver cannot check where a time comes from: this is a
+rule for the host.
+
+**The receiver clock is tuned like a PLL, before recording** (as the node clock in the node
+handoff §11: acquire, lock, track). The host sends GPS time samples; the receiver fits its offset
+and rate against them, so only tiny corrections remain once a recording runs, and the loop
+cannot oscillate.
+
+| `clock_state` | Name | When | GPS samples | Beacons |
+| --- | --- | --- | --- | --- |
+| 0 | not set | No `R_SET_TIME` since boot | — | None |
+| 1 | locking | First samples: offset and rate being fitted (acquire), then a slow loop until the error stays small (lock) | Applied; steps allowed | None (proposal, below) |
+| 2 | locked | Error and rate estimate stable | Applied, as slew only | Sent to every ready node |
+| 3 | holding | A node is recording | Measured, **not applied**: the rate is held | Sent |
+
+- **Beacons start at the first lock** (proposal, to confirm in R6), so the nodes never follow a
+  clock that is still being tuned. Until then a `REC_START_ALL` with a future start time gets
+  `NOT_SYNCED` from each node, as the node protocol already says.
+- **Once beacons have started, only slew** changes the receiver clock, so the time the nodes
+  follow never jumps (RD-4 amendment).
+- **While any node is recording, the receiver stops taking corrections from GPS** and holds its
+  rate, so two loops (receiver on GPS, nodes on the receiver) never run on top of each other. The
+  nodes keep tracking the receiver's beacons. When no node records any more, the receiver goes
+  back to locked and applies the GPS samples again, by slew.
+- **"Recording"** counts states 1 (recording) and 2 (waiting for `start_at_us`) of the node's
+  `REC_STATUS`. The receiver learns it from the `REC_START`, `REC_START_ALL` and `REC_STOP`
+  responses it forwards, and from `REC_STATUS` requests of its own (on connect and every few
+  seconds), which also catch a session that ends by its `duration_s`. A node that disconnects
+  while recording most likely keeps recording to flash: it still counts as recording until it
+  reconnects and reports otherwise.
+- Proposal, to decide in R6: holding also when GPS samples stop coming (GPS lost), with a
+  timeout; the clock then runs at its last fitted rate.
+
+**`R_SET_TIME`**: `utc_us` is the GPS time when the receiver gets the frame. The response gives
+`offset_us`, the receiver clock minus `utc_us` before any change, and `applied` (1 if the sample
+or step was used, 0 if only measured).
+
+| `mode` | Allowed | Refused |
+| --- | --- | --- |
+| 0, step | Before beacons start (not set, locking). Again once beacons run, but only while no node is recording: the receiver then tells the nodes to drop their sync and start over, and goes back to locking | While any node is recording: status `RECORDING` (0x04) |
+| 1, correction sample | Always. Applied in locking and locked; measured only in holding (`applied` = 0) | — |
+
+- In holding, the `offset_us` the receiver returns shows how far its clock drifts from GPS during
+  the recording, without correcting it: the backend can log it with the session.
+- The USB delay (about 1 ms, varying) does not matter for the sync between the nodes: they all
+  follow the receiver's clock, whatever its offset from UTC. It only shifts the node data against
+  the GPS track by about a millisecond, far below what the speed plot can show.
+
+**Telling the nodes to drop their sync needs a node protocol change.** Today `SYNC_BEACON` has
+no way to say "the time base changed, acquire again"; a node in track would slew slowly toward
+the stepped time instead. Proposal, to make in SISMO_node first (with node step 9), not here: a
+u8 `epoch` in `SYNC_BEACON`, which the receiver increments at each step after beacons have
+started; a node that sees a new `epoch` drops its sync and acquires again (a step is allowed
+there: it is not recording). Built on both sides in R6 and node step 9.
+
+**Beacons are the receiver's.** After the first lock it sends `SYNC_BEACON` to every ready node;
+the host may not send `SYNC_BEACON` itself (`RELAY_REFUSED`).
+
+Possible later: the GNSS module's PPS output on a XIAO pin for a much more exact UTC (one wire and
+a timer capture). Not needed for the 1 ms target between nodes.
 
 ## 8. Finding the port, and the log
 
 - The receiver enumerates as VID/PID 0x2FE3 / 0x0005, product "SISMO receiver" (R1), with the chip
   ID as USB serial number. The host finds it by VID/PID or product, never by COM number.
-- **Log: a second CDC-ACM port** (**RP-7**, open question in handoff §7):
+- **Log: a second CDC-ACM port** (**RP-7**, was an open question in handoff §7):
   - interface 0 = relay protocol, interface 2 = text log (the R1 port today);
   - Linux: `/dev/serial/by-id/usb-SISMO_SISMO_receiver_<serial>-if00` for the relay, `-if02` for
     the log; Windows: two "USB Serial Device" ports, told apart by interface number (`MI_00`,
     `MI_02`);
   - the log can be read with any terminal, also when the relay is broken, and it costs the relay
-    no bandwidth;
-  - the alternative, `R_LOG` events on the single port, saves one port but needs the tool to read
-    the log, and mixes log text into the data stream.
-- Throughput note for R4: on the node, Zephyr's CDC-ACM class managed 110 kB/s at 64 MHz (protocol
-  5.3), below the 131–142 kB/s a BLE download needs. The nRF52840 runs at 64 MHz, so the relay
-  port will likely need the node's copy of the class (`sismo_cdc_acm.c`, large bulk IN
-  transfers). Measured in R4 before deciding.
+    no bandwidth.
+- **USB class (decided):** from R4 the relay port uses the node's copy of the CDC-ACM class
+  (`SISMO_node/src/transport/usb/sismo_cdc_acm.c`, large bulk IN transfers), copied with a note
+  of where it came from. Same reason as on the node: Zephyr's class reached only 110 kB/s at
+  64 MHz (protocol.md 5.3), below the 131–142 kB/s of a BLE download, and the nRF52840 runs at
+  64 MHz. The rate obtained is measured and reported in R4.
 
 ## 9. Examples
 
@@ -306,20 +383,33 @@ envelope:  07  07 00 23 01 20 1d be
 on wire:   00  03 07 07 06 23 01 20 1d be  00
 ```
 
-## 10. Proposals to decide
+## 10. Decisions (Denis, 2026-12-23)
 
-| # | Question | Proposal |
+| # | Question | Decision |
 | --- | --- | --- |
 | RP-1 | How the host names a node | By `node_id` (1–254); 0x00 the receiver, 0xFF every connected node. Not by slot or BLE address |
 | RP-2 | CRC over the envelope | None: the frame's own CRC and `len` plus USB's packet CRC cover it (section 2) |
-| RP-3 | Fan-out to every node | `addr` 0xFF: the receiver sends the request to each node, each answers with its own address |
-| RP-4 | Which nodes to connect (handoff §7) | A list of `node_id`s in settings; empty = any SISMO node with an ID |
-| RP-5 | Who owns the time base (handoff §7) | The ZUBoard sets the receiver clock from GPS UTC (step once, then slew); the receiver beacons it to the nodes; no beacon before it is set |
+| RP-3 | Fan-out to every node | `addr` 0xFF: the receiver sends the request to each node, each answers with its own address. **Changed:** erase, DFU, `SET_IDENTITY` and `SESS_READ` to 0xFF are refused (`RELAY_REFUSED`) and reach no node; one frame never erases, updates or renumbers every node (section 4.3) |
+| RP-4 | Which nodes to connect (was handoff §7) | A list of `node_id`s in settings; empty = any SISMO node with an ID |
+| RP-5 | Who owns the time base (was handoff §7) | The ZUBoard sets the receiver clock from GPS UTC; the receiver beacons it to the nodes. **Changed:** first setting only from a valid GPS time; receiver clock tuned like a PLL before recording (acquire, lock, track); step only before beacons start or while no node records (the nodes then drop their sync); slew only once beacons run; GPS corrections held while any node records; clock state not set / locking / locked / holding (section 7) |
 | RP-6 | Updating the receiver | `R_ENTER_UF2`, so the ZUBoard or PC can start the UF2 bootloader without a double-tap |
-| RP-7 | Log (handoff §7) | A second CDC-ACM port, text, interface 2; the relay on interface 0 |
-| RP-8 | `PREVIEW_FFT` to SISMO_web `spectrum` (handoff §7, RD-1 follow-up) | In the SISMO_web backend; the receiver forwards node frames unchanged |
+| RP-7 | Log (was handoff §7) | A second CDC-ACM port, text, interface 2; the relay on interface 0 |
+| RP-8 | `PREVIEW_FFT` to SISMO_web `spectrum` (was handoff §7, RD-1 follow-up) | In the SISMO_web backend; the receiver forwards node frames unchanged |
 
-No change to the node protocol is needed for any of these.
+Also decided:
+
+- Duplicate `node_id`s are reported in `R_GET_STATUS` too, not only in `R_SCAN_RESULT`.
+- The relay port uses the node's CDC-ACM class copy (`sismo_cdc_acm.c`) from R4 (section 8).
+
+**Still to confirm:**
+
+- Section 4.3: commands in neither 0xFF list (`REC_START`, `SESS_READ_ABORT`, `SET_RATE`,
+  `SET_RANGE`, `REBOOT`) are refused to 0xFF for now; the allowed list is closed.
+- Section 7: beacons start at the first lock; holding also when GPS samples stop. Both in R6.
+
+**Node protocol change needed (to propose in SISMO_node, with node step 9):** a way for the
+receiver to tell the nodes to drop their sync after a step (proposal: a u8 `epoch` in
+`SYNC_BEACON`, section 7). Every other decision needs no change to the node protocol.
 
 ## 11. Host side (for R4)
 
@@ -327,4 +417,5 @@ No change to the node protocol is needed for any of these.
   and unwraps by `addr`, so every existing command and the download work through the receiver
   unchanged. Proposed: `--receiver [--node <node_id>]`.
 - The SISMO_web backend reads the same port: preview events by `addr` (via the node's wheel),
-  `R_NODE_STATE` for which sensors are present, and `R_SET_TIME` from GPS.
+  `R_NODE_STATE` for which sensors are present, and `R_SET_TIME` from GPS: the first one once
+  GPS reports a valid time, then periodic correction samples (mode 1).

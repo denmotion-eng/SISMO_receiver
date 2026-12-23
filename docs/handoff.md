@@ -1,6 +1,7 @@
 # Handoff — SISMO receiver firmware (XIAO nRF52840)
 
-**Status: draft for Denis's review (2026-12-23). No code before approval.**
+**Status: approved by Denis (2026-12-23). R1 done (`bbff55e`); R2 done, relay protocol
+approved v1 (`docs/relay_protocol.md`). Next: R3.**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
@@ -42,10 +43,10 @@ Windows PC as central (`tools/sismo_dl.py --ble`).
 | --- | --- |
 | BLE central | Connect to up to **4 SISMO nodes** at once. Find them by the SISMO service UUID (`60160001-02fa-4f83-9fde-2e1481c4853a`) and their name `SISMO-<node_id>`. 2M PHY, data length 251, ATT MTU 498 (frames up to 495 bytes, as the node offers). Reconnect on its own after a link loss. |
 | Node protocol | Speak the node protocol as it is (`SISMO_node/docs/protocol.md`): requests on Command, responses on Response, events on Preview and Bulk. The receiver does not change the node protocol; a needed change is proposed in SISMO_node first. |
-| USB to host | USB CDC-ACM serial port, frames COBS-encoded with a 0x00 delimiter, as on the node. A small envelope tells which node a frame is for or from, plus receiver-own commands (status, scan, connect list, set time). Envelope proposed in `docs/relay_protocol.md` (step R2) before coding. |
+| USB to host | USB CDC-ACM serial port, frames COBS-encoded with a 0x00 delimiter, as on the node. A one-byte envelope tells which node a frame is for or from (`node_id`, 0x00 the receiver, 0xFF every node), plus receiver-own commands (status, scan, node list, time, reboot, UF2 bootloader). Approved v1: `docs/relay_protocol.md`. A second CDC-ACM port carries the text log. The relay port uses the node's CDC-ACM class copy (`sismo_cdc_acm.c`). |
 | Live preview | Forward every `PREVIEW_*` event from every node to the host, with the node it came from. About 1.5 kB/s per node, 6 kB/s for 4. |
 | Download | Bulk download of a session from one node through the receiver (node measured 131–142 kB/s over BLE to a PC). Downloads go one node at a time; USB straight to the node stays the fast path (635–663 kB/s). |
-| Time | The receiver keeps the central clock for `SYNC_BEACON` (RD-4): set from the host (ZUBoard time, from GPS, UTC µs), then free-running on the nRF52840 crystal between settings. |
+| Time | The receiver keeps the central clock for `SYNC_BEACON` (RD-4), in UTC µs, set by the ZUBoard from GPS only (first setting once GPS has a valid time, never the system clock). It is tuned like a PLL before recording (acquire, lock, track), takes only slew once beacons run, and holds its rate, ignoring GPS, while any node records (`docs/relay_protocol.md` section 7, RP-5). |
 | Time sync | Send `SYNC_BEACON` to each connected node (RD-4: about 1 ms between nodes after the node's filter; the node slews, never steps, RD-4 amendment). Measure the real GATT delay (node step 9). |
 | Start all | Send `REC_START_ALL` with the same session ID and a common future `start_at_us` to every connected node (protocol P-1). |
 | Security (later) | Bond with the nodes when node step 10 adds bonding with an accept list (RD-6). |
@@ -57,8 +58,8 @@ Windows PC as central (`tools/sismo_dl.py --ble`).
 - nRF Connect SDK **v3.4.3**, same as the node; board `xiao_ble`. The
   nRF52840 has one core, so no sysbuild network-core image (sysbuild may
   still be used for consistency).
-- Logging: the XIAO has no UART debugger, so the log goes over USB too
-  (second CDC-ACM port, or log frames in the relay protocol; decided in R1/R2).
+- Logging: the XIAO has no UART debugger, so the log goes over USB too, on a
+  second CDC-ACM port, as text (RP-7).
 - Reuse from SISMO_node where it fits: frame CRC (CRC-16/CCITT-FALSE), COBS,
   the PC tool (`tools/sismo_dl.py` gets a mode that goes through the
   receiver). Copied code keeps a note of where it came from; shared code is
@@ -102,14 +103,21 @@ Steps are numbered R1… so they are not confused with the node's steps.
 4. **R4 — USB relay, host-tested parser.** The envelope parser and COBS on
    `native_sim`, then commands from the PC through the receiver to the node,
    preview events forwarded, a bulk download through the receiver.
-   `sismo_dl.py` gets a mode for it. Measure the preview loss and the download
-   rate through the receiver.
+   `sismo_dl.py` gets a mode for it. The relay port uses the node's CDC-ACM
+   class copy (`sismo_cdc_acm.c`); the log moves to a second port. Check
+   `R_ENTER_UF2` on the board. Measure the preview loss, the USB rate and
+   the download rate through the receiver.
 5. **R5 — Several nodes.** Up to 4 connections, a node table (slot, node ID,
    wheel, link state), connection intervals chosen so 4 previews and one
    download fit. With one DK, test reconnects and the table; test 4 nodes
    when they exist (or with fake peripherals on spare boards).
-6. **R6 — Time sync, with node step 9.** Central clock set from the host;
-   `SYNC_BEACON` sent to each node; measure the real GATT delay. Proposed
+6. **R6 — Time sync, with node step 9.** Central clock set from GPS through
+   the host and tuned like a PLL (acquire, lock, track; held while a node
+   records; `docs/relay_protocol.md` section 7). Design the beacon period,
+   filter, thresholds and slew limits with the node (node handoff §11 numbers
+   as starting values), and the "drop your sync" signal after a step (node
+   protocol change, proposed in SISMO_node first). `SYNC_BEACON` sent to each
+   node; measure the real GATT delay. Proposed
    measurement on the bench: a wire from a XIAO pin to a DK pin; the XIAO
    toggles it when it queues a beacon, and the DK time-stamps the edge with
    its hardware timer (GPIOTE → DPPI → TIMER, as for INT1) and compares it
@@ -134,15 +142,19 @@ Steps are numbered R1… so they are not confused with the node's steps.
 
 ## 7. Open questions (do not decide alone)
 
-- USB envelope and receiver-own commands (step R2).
-- Where `PREVIEW_FFT` becomes a SISMO_web `spectrum` message: in the receiver
-  or in the SISMO_web backend (RD-1 follow-up). Proposal: in the backend, so
-  the receiver stays a plain relay.
-- Which nodes the receiver connects to: any SISMO node in range, or only
-  node IDs from a list kept in its settings (matters before bonding exists).
-- Who owns the time base: proposal, the ZUBoard sets the receiver clock from
-  GPS (UTC) and the receiver beacons it to the nodes.
+Closed 2026-12-23 by the relay protocol decisions (`docs/relay_protocol.md`
+section 10): USB envelope and receiver commands (RP-1 to RP-3, RP-6),
+`PREVIEW_FFT` to `spectrum` in the SISMO_web backend (RP-8), node list in
+settings (RP-4), time base from GPS through the ZUBoard (RP-5), log on a
+second USB port (RP-7).
+
+Still open:
+
+- Commands to 0xFF that neither list in `docs/relay_protocol.md` 4.3 names
+  (`REC_START`, `SESS_READ_ABORT`, `SET_RATE`, `SET_RANGE`, `REBOOT`): refused
+  for now, to confirm.
+- Beacons start at the receiver's first lock, and holding when GPS samples
+  stop (R6).
 - Where the PC tool lives once two repos use it (stay in SISMO_node, or a
   shared tools repo).
-- Log over a second USB serial port or inside the relay protocol (step R1/R2).
 - USB VID/PID for production (deferred, same as the node).
