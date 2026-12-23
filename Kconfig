@@ -1,0 +1,23 @@
+# SISMO receiver application Kconfig.
+
+menu "SISMO receiver"
+
+config SISMO_HEARTBEAT_TICK_MS
+	int "Heartbeat tick in milliseconds"
+	default 100
+	range 10 1000
+	help
+	  Period of the main loop tick that drives the heartbeat LED. The LED
+	  pattern (src/common/heartbeat_pattern.c) is counted in ticks.
+
+config SISMO_STATUS_PERIOD_S
+	int "Status log line period in seconds"
+	default 10
+	range 1 3600
+	help
+	  The main loop logs one "alive" line with the uptime this often, so the
+	  USB log can be checked without any other activity.
+
+endmenu
+
+source "Kconfig.zephyr"

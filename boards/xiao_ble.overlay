@@ -1,0 +1,14 @@
+/*
+ * SISMO receiver: XIAO nRF52840 (board xiao_ble).
+ *
+ * The board already provides the USB CDC-ACM UART used as console and log
+ * (board_cdc_acm_uart, boards/common/usb/cdc_acm_serial.dtsi) and the RGB
+ * LED as led0 (red), led1 (green), led2 (blue).
+ */
+
+/ {
+	aliases {
+		/* Heartbeat: green LED. Pins are named here only. */
+		heartbeat-led = &led1;
+	};
+};
