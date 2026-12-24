@@ -1,0 +1,444 @@
+/**
+ * @file    test_relay.c
+ * @brief   Relay protocol logic (relay_core.c), checked against
+ *          docs/relay_protocol.md: envelope bytes of section 9, the refusal
+ *          rules of sections 3 and 4.3, the in-flight table (4.1), the
+ *          download tracker (4.4) and the receiver payloads (5).
+ */
+
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <zephyr/ztest.h>
+
+#include "proto_defs.h"
+#include "proto_frame.h"
+#include "relay_core.h"
+
+/* Build an envelope addr + request frame into env. */
+static size_t prv_env(uint8_t *env, size_t cap, uint8_t addr, uint8_t id,
+                      uint8_t seq, const uint8_t *payload, uint16_t plen)
+{
+    size_t len = 0U;
+
+    env[0] = addr;
+    zassert_equal(proto_frame_build_request(&env[1], cap - 1U, id, seq,
+                                            payload, plen, &len),
+                  PROTO_FRAME_OK, "build");
+    return len + 1U;
+}
+
+/* ---- Envelope ---------------------------------------------------------- */
+
+ZTEST_SUITE(envelope, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST(envelope, test_parse_example)
+{
+    /* Section 9: GET_VERSION to node 3, seq 5. */
+    static const uint8_t env[] = { 0x03, 0x06, 0x00, 0x10, 0x05, 0x8f,
+                                   0xf0 };
+    relay_env_t e;
+
+    zassert_equal(relay_env_parse(env, sizeof(env), &e), 0, "parse");
+    zassert_equal(e.addr, 3U, "addr");
+    zassert_equal(e.id, PROTO_CMD_GET_VERSION, "id");
+    zassert_equal(e.seq, 5U, "seq");
+    zassert_equal(e.frame_len, 6U, "frame_len");
+    zassert_equal_ptr(e.frame, &env[1], "frame pointer");
+    zassert_equal(e.payload_len, 0U, "payload");
+}
+
+ZTEST(envelope, test_parse_rejects)
+{
+    uint8_t     env[16];
+    relay_env_t e;
+    size_t      n = prv_env(env, sizeof(env), 3U, PROTO_CMD_GET_VERSION, 5U,
+                            NULL, 0U);
+
+    /* A lost byte changes the length: no longer matches len. */
+    zassert_equal(relay_env_parse(env, n - 1U, &e), -EINVAL, "short");
+    /* An extra byte after the frame. */
+    env[n] = 0x55U;
+    zassert_equal(relay_env_parse(env, n + 1U, &e), -EINVAL, "long");
+    /* Bad CRC. */
+    env[n - 1U] ^= 0x01U;
+    zassert_equal(relay_env_parse(env, n, &e), -EINVAL, "crc");
+    /* Address alone. */
+    zassert_equal(relay_env_parse(env, 1U, &e), -EINVAL, "addr only");
+    zassert_equal(relay_env_parse(NULL, n, &e), -EINVAL, "NULL");
+}
+
+ZTEST(envelope, test_no_node_example)
+{
+    /* Section 9: REC_STATUS seq 1 to node 7, not connected: NO_NODE. */
+    static const uint8_t env_expect[]  = { 0x07, 0x07, 0x00, 0x23, 0x01,
+                                           0x20, 0x1d, 0xbe };
+    static const uint8_t wire_expect[] = { 0x00, 0x03, 0x07, 0x07, 0x06,
+                                           0x23, 0x01, 0x20, 0x1d, 0xbe,
+                                           0x00 };
+    uint8_t env[16];
+    uint8_t wire[RELAY_WIRE_LEN(16U)];
+    size_t  elen = 0U;
+    size_t  wlen = 0U;
+
+    zassert_equal(relay_env_response(7U, PROTO_CMD_REC_STATUS, 1U,
+                                     RELAY_ST_NO_NODE, NULL, 0U, env,
+                                     sizeof(env), &elen), 0, "response");
+    zassert_equal(elen, sizeof(env_expect), "env length");
+    zassert_mem_equal(env, env_expect, sizeof(env_expect), "env bytes");
+    zassert_equal(relay_env_encode(env, elen, wire, sizeof(wire), &wlen), 0,
+                  "encode");
+    zassert_equal(wlen, sizeof(wire_expect), "wire length");
+    zassert_mem_equal(wire, wire_expect, sizeof(wire_expect), "wire bytes");
+}
+
+ZTEST(envelope, test_encode_largest_node_frame)
+{
+    /* A 495-byte node event, with zeros in it, round-trips through COBS. */
+    static uint8_t env[496];
+    static uint8_t wire[RELAY_WIRE_LEN(496U)];
+    static uint8_t back[496];
+    size_t         wlen = 0U;
+    size_t         blen = 0U;
+    size_t         i;
+
+    for (i = 0U; i < sizeof(env); i++)
+    {
+        env[i] = (uint8_t)(i % 7U);
+    }
+    zassert_equal(relay_env_encode(env, sizeof(env), wire, sizeof(wire),
+                                   &wlen), 0, "encode");
+    zassert_equal(wire[0], 0x00U, "leading delimiter");
+    zassert_equal(wire[wlen - 1U], 0x00U, "trailing delimiter");
+    for (i = 1U; i < (wlen - 1U); i++)
+    {
+        zassert_not_equal(wire[i], 0x00U, "zero inside at %u",
+                          (unsigned int)i);
+    }
+    zassert_equal(proto_cobs_decode(&wire[1], wlen - 2U, back, sizeof(back),
+                                    &blen), PROTO_FRAME_OK, "decode");
+    zassert_equal(blen, sizeof(env), "length back");
+    zassert_mem_equal(back, env, sizeof(env), "bytes back");
+    /* One byte short of room. */
+    zassert_equal(relay_env_encode(env, sizeof(env), wire,
+                                   RELAY_WIRE_LEN(496U) - 1U, &wlen),
+                  -EINVAL, "too small");
+}
+
+ZTEST(envelope, test_response_with_payload)
+{
+    static const uint8_t pl[] = { 0xAA, 0x00, 0xBB };
+    uint8_t       env[32];
+    size_t        elen = 0U;
+    proto_frame_t f;
+
+    zassert_equal(relay_env_response(0U, RELAY_CMD_R_GET_STATUS, 9U, 0U, pl,
+                                     sizeof(pl), env, sizeof(env), &elen),
+                  0, "response");
+    zassert_equal(elen, 1U + sizeof(pl) + PROTO_RSP_OVERHEAD, "length");
+    zassert_equal(proto_frame_parse_response(&env[1], elen - 1U, &f),
+                  PROTO_FRAME_OK, "parse back");
+    zassert_equal(f.id, RELAY_CMD_R_GET_STATUS, "id");
+    zassert_equal(f.seq, 9U, "seq");
+    zassert_mem_equal(f.payload, pl, sizeof(pl), "payload");
+    zassert_equal(relay_env_response(0U, 0x81U, 0U, 0U, pl, sizeof(pl), env,
+                                     10U, &elen), -EINVAL, "too small");
+}
+
+/* ---- Routing rules ----------------------------------------------------- */
+
+ZTEST_SUITE(rules, NULL, NULL, NULL, NULL, NULL);
+
+static uint8_t prv_check(uint8_t addr, uint8_t id, uint16_t plen)
+{
+    static const uint8_t zeros[80] = { 0 };
+    uint8_t     env[100];
+    relay_env_t e;
+    size_t      n = prv_env(env, sizeof(env), addr, id, 1U, zeros, plen);
+
+    zassert_equal(relay_env_parse(env, n, &e), 0, "parse");
+    return relay_check_node_request(&e);
+}
+
+ZTEST(rules, test_sync_beacon_refused)
+{
+    zassert_equal(prv_check(3U, PROTO_CMD_SYNC_BEACON, 8U),
+                  RELAY_ST_REFUSED, "to one node");
+    zassert_equal(prv_check(RELAY_ADDR_ALL, PROTO_CMD_SYNC_BEACON, 8U),
+                  RELAY_ST_REFUSED, "to every node");
+}
+
+ZTEST(rules, test_request_size)
+{
+    /* 64-byte frame: payload 58. */
+    zassert_equal(prv_check(3U, PROTO_CMD_SET_PREVIEW, 58U), 0U, "64 B");
+    zassert_equal(prv_check(3U, PROTO_CMD_SET_PREVIEW, 59U),
+                  RELAY_ST_REFUSED, "65 B");
+}
+
+ZTEST(rules, test_one_node_anything)
+{
+    /* To one node, everything but SYNC_BEACON passes (the node decides). */
+    zassert_equal(prv_check(3U, PROTO_CMD_SESS_ERASE, 4U), 0U, "erase");
+    zassert_equal(prv_check(3U, PROTO_CMD_SESS_READ, 13U), 0U, "read");
+    zassert_equal(prv_check(3U, PROTO_CMD_ENTER_DFU, 0U), 0U, "dfu");
+    zassert_equal(prv_check(3U, 0x7FU, 0U), 0U, "unknown id");
+}
+
+ZTEST(rules, test_every_node_refused)
+{
+    static const uint8_t refused[] = {
+        PROTO_CMD_SESS_ERASE, PROTO_CMD_ERASE_ALL_PREPARE,
+        PROTO_CMD_ERASE_ALL_CONFIRM, PROTO_CMD_ENTER_DFU,
+        PROTO_CMD_SET_IDENTITY, PROTO_CMD_SESS_READ, PROTO_CMD_REC_START,
+        PROTO_CMD_SESS_READ_ABORT, PROTO_CMD_REBOOT, 0x7FU
+    };
+    size_t i;
+
+    for (i = 0U; i < sizeof(refused); i++)
+    {
+        zassert_equal(prv_check(RELAY_ADDR_ALL, refused[i], 0U),
+                      RELAY_ST_REFUSED, "id 0x%02x", refused[i]);
+    }
+}
+
+ZTEST(rules, test_every_node_allowed)
+{
+    static const uint8_t allowed[] = {
+        PROTO_CMD_REC_START_ALL, PROTO_CMD_REC_STOP, PROTO_CMD_REC_STATUS,
+        PROTO_CMD_GET_TIME, PROTO_CMD_SET_PREVIEW, PROTO_CMD_SET_RATE,
+        PROTO_CMD_SET_RANGE, PROTO_CMD_GET_VERSION, PROTO_CMD_GET_BATTERY,
+        PROTO_CMD_GET_ENVIRONMENT, PROTO_CMD_GET_RATE, PROTO_CMD_GET_RANGE,
+        PROTO_CMD_GET_PREVIEW, PROTO_CMD_GET_IDENTITY, PROTO_CMD_SELF_TEST,
+        PROTO_CMD_SESS_LIST
+    };
+    size_t i;
+
+    for (i = 0U; i < sizeof(allowed); i++)
+    {
+        zassert_equal(prv_check(RELAY_ADDR_ALL, allowed[i], 0U), 0U,
+                      "id 0x%02x", allowed[i]);
+    }
+}
+
+/* ---- Requests in flight ------------------------------------------------ */
+
+ZTEST_SUITE(track, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST(track, test_add_take)
+{
+    relay_track_t t;
+
+    relay_track_init(&t);
+    zassert_equal(relay_track_add(&t, 1U, 0x10U, 5U, 100U), 0, "add");
+    zassert_true(relay_track_has(&t, 1U, 0x10U, 5U), "has");
+    zassert_false(relay_track_has(&t, 2U, 0x10U, 5U), "other node");
+    zassert_false(relay_track_has(&t, 1U, 0x10U, 6U), "other seq");
+    zassert_false(relay_track_take(&t, 1U, 0x11U, 5U), "other id");
+    zassert_true(relay_track_take(&t, 1U, 0x10U, 5U), "take");
+    zassert_false(relay_track_has(&t, 1U, 0x10U, 5U), "gone");
+    zassert_false(relay_track_take(&t, 1U, 0x10U, 5U), "twice");
+}
+
+ZTEST(track, test_retry_one_entry)
+{
+    relay_track_t t;
+    uint32_t      i;
+
+    relay_track_init(&t);
+    /* A retry refreshes the entry: the table never fills with retries. */
+    for (i = 0U; i < (2U * RELAY_TRACK_MAX); i++)
+    {
+        zassert_equal(relay_track_add(&t, 1U, 0x31U, 9U, i), 0, "retry");
+    }
+    zassert_true(relay_track_take(&t, 1U, 0x31U, 9U), "take");
+    zassert_false(relay_track_take(&t, 1U, 0x31U, 9U), "only one");
+}
+
+ZTEST(track, test_full)
+{
+    relay_track_t t;
+    uint32_t      i;
+
+    relay_track_init(&t);
+    for (i = 0U; i < RELAY_TRACK_MAX; i++)
+    {
+        zassert_equal(relay_track_add(&t, 1U, 0x10U, (uint8_t)i, 0U), 0,
+                      "add %u", i);
+    }
+    zassert_equal(relay_track_add(&t, 1U, 0x10U, 200U, 0U), -ENOMEM,
+                  "full");
+}
+
+ZTEST(track, test_expire)
+{
+    relay_track_t t;
+
+    relay_track_init(&t);
+    (void)relay_track_add(&t, 1U, 0x10U, 1U, 1000U);
+    (void)relay_track_add(&t, 1U, 0x10U, 2U, 3000U);
+    zassert_equal(relay_track_expire(&t, 5999U), 0U, "none yet");
+    zassert_equal(relay_track_expire(&t, 6000U), 1U, "first");
+    zassert_false(relay_track_has(&t, 1U, 0x10U, 1U), "first gone");
+    zassert_true(relay_track_has(&t, 1U, 0x10U, 2U), "second kept");
+
+    /* Across the 32-bit wrap of the ms clock. */
+    relay_track_init(&t);
+    (void)relay_track_add(&t, 1U, 0x10U, 3U, 0xFFFFFF00U);
+    zassert_equal(relay_track_expire(&t, 0x00001000U), 0U, "wrap, early");
+    zassert_equal(relay_track_expire(&t, 0x00001300U), 1U, "wrap, late");
+}
+
+ZTEST(track, test_pop_node)
+{
+    relay_track_t       t;
+    relay_track_entry_t e;
+    uint32_t            n = 0U;
+
+    relay_track_init(&t);
+    (void)relay_track_add(&t, 1U, 0x10U, 1U, 0U);
+    (void)relay_track_add(&t, 2U, 0x23U, 2U, 0U);
+    (void)relay_track_add(&t, 1U, 0x31U, 3U, 0U);
+    while (relay_track_pop_node(&t, 1U, &e))
+    {
+        zassert_equal(e.node_id, 1U, "node");
+        n++;
+    }
+    zassert_equal(n, 2U, "two for node 1");
+    zassert_true(relay_track_has(&t, 2U, 0x23U, 2U), "node 2 kept");
+}
+
+/* ---- Download ---------------------------------------------------------- */
+
+ZTEST_SUITE(download, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST(download, test_one_at_a_time)
+{
+    relay_dl_t dl;
+
+    relay_dl_init(&dl);
+    zassert_equal(relay_dl_check(&dl, 1U), 0U, "free");
+    relay_dl_begin(&dl, 1U, 0U);
+    zassert_equal(relay_dl_check(&dl, 1U), 0U, "same node may re-read");
+    zassert_equal(relay_dl_check(&dl, 2U), RELAY_ST_DL_ACTIVE, "other");
+    relay_dl_response(&dl, 1U, PROTO_ST_OK, 10U);
+    relay_dl_chunk(&dl, 1U, 20U);
+    relay_dl_end(&dl, 2U);
+    zassert_equal(relay_dl_check(&dl, 2U), RELAY_ST_DL_ACTIVE,
+                  "end by another node does nothing");
+    relay_dl_end(&dl, 1U);
+    zassert_equal(relay_dl_check(&dl, 2U), 0U, "ended");
+}
+
+ZTEST(download, test_refused_response_frees)
+{
+    relay_dl_t dl;
+
+    relay_dl_init(&dl);
+    relay_dl_begin(&dl, 1U, 0U);
+    relay_dl_response(&dl, 1U, PROTO_ST_BUSY, 5U);
+    zassert_equal(relay_dl_check(&dl, 2U), 0U, "freed");
+}
+
+ZTEST(download, test_stall)
+{
+    relay_dl_t dl;
+
+    relay_dl_init(&dl);
+    relay_dl_begin(&dl, 1U, 0U);
+    relay_dl_chunk(&dl, 1U, 4000U);
+    zassert_false(relay_dl_expire(&dl, 8999U), "chunk kept it alive");
+    zassert_true(relay_dl_expire(&dl, 9000U), "5 s quiet");
+    zassert_equal(relay_dl_check(&dl, 2U), 0U, "freed");
+    zassert_false(relay_dl_expire(&dl, 20000U), "nothing to expire");
+}
+
+/* ---- Receiver payloads ------------------------------------------------- */
+
+ZTEST_SUITE(payloads, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST(payloads, test_version)
+{
+    static const relay_version_t v = { 0U, 1U, 0U, "dev",
+                                       "0123456789abcdef" };
+    uint8_t out[RELAY_VERSION_PAYLOAD_LEN];
+
+    zassert_equal(relay_pack_version(&v, out), 23U, "length");
+    zassert_equal(out[1], 1U, "minor");
+    zassert_equal(out[3], RELAY_PROTOCOL_VERSION, "relay protocol");
+    zassert_mem_equal(&out[4], "dev\0\0\0\0\0", 8U, "extra");
+    zassert_mem_equal(&out[12], "01234567", 8U, "git hash cut to 8");
+    zassert_equal(out[20], 65U, "max envelope lo");
+    zassert_equal(out[21], 0U, "max envelope hi");
+    zassert_equal(out[22], 4U, "max nodes");
+}
+
+ZTEST(payloads, test_status)
+{
+    relay_status_t st;
+    uint8_t        out[160];
+    const uint8_t *n = &out[3];
+
+    (void)memset(&st, 0, sizeof(st));
+    st.clock_state = 0U;
+    st.scanning    = 1U;
+    st.count       = 1U;
+    st.node[0].slot            = 0U;
+    st.node[0].node_id         = 1U;
+    st.node[0].link_state      = 2U;
+    st.node[0].bt_addr[0]      = 0x11U;
+    st.node[0].bt_addr[5]      = 0x66U;
+    st.node[0].bt_addr_type    = 1U;
+    st.node[0].rssi_dbm        = -40;
+    st.node[0].interval_1250us = 24U;
+    st.node[0].phy             = 0x22U;
+    st.node[0].att_mtu         = 498U;
+    st.node[0].events_forwarded = 0x01020304UL;
+    st.node[0].events_dropped  = 7U;
+    st.dup_count = 1U;
+    st.dup[0].node_id      = 1U;
+    st.dup[0].bt_addr[0]   = 0xAAU;
+    st.dup[0].bt_addr_type = 1U;
+
+    zassert_equal(relay_pack_status(&st, out, sizeof(out)),
+                  3U + 26U + 1U + 8U, "length");
+    zassert_equal(out[1], 1U, "scanning");
+    zassert_equal(out[2], 1U, "count");
+    zassert_equal(n[1], 1U, "node_id");
+    zassert_equal(n[3], 2U, "ready");
+    zassert_equal(n[4], 0x11U, "addr lsb");
+    zassert_equal(n[9], 0x66U, "addr msb");
+    zassert_equal(n[10], 1U, "random");
+    zassert_equal((int8_t)n[11], -40, "rssi");
+    zassert_equal(n[12], 24U, "interval");
+    zassert_equal(n[14], 0x22U, "phy");
+    zassert_equal(n[15] | (n[16] << 8), 498, "mtu");
+    zassert_equal(n[17], 0x04U, "forwarded lsb");
+    zassert_equal(n[20], 0x01U, "forwarded msb");
+    zassert_equal(n[21], 7U, "dropped");
+    zassert_equal(n[25], 0U, "reserved");
+    zassert_equal(out[29], 1U, "dup_count");
+    zassert_equal(out[30], 1U, "dup node_id");
+    zassert_equal(out[31], 0xAAU, "dup addr");
+    zassert_equal(out[37], 1U, "dup type");
+
+    /* All entries: 140 bytes, as section 5 says. */
+    st.count     = 4U;
+    st.dup_count = 4U;
+    zassert_equal(relay_pack_status(&st, out, sizeof(out)), 140U, "max");
+    zassert_equal(relay_pack_status(&st, out, 139U), 0U, "too small");
+    st.count = 5U;
+    zassert_equal(relay_pack_status(&st, out, sizeof(out)), 0U, "5 nodes");
+}
+
+ZTEST(payloads, test_node_state)
+{
+    uint8_t out[RELAY_NODE_STATE_LEN];
+
+    zassert_equal(relay_pack_node_state(3U, 0U, 0U, 0x08U, 2U, out), 5U,
+                  "length");
+    zassert_equal(out[0], 3U, "node");
+    zassert_equal(out[3], 0x08U, "reason");
+    zassert_equal(out[4], 2U, "wheel");
+}

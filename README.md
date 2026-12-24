@@ -4,9 +4,9 @@ Firmware for the SISMO receiver: a Seeed XIAO nRF52840 plugged into the ZUBoard 
 the Bluetooth LE central of the 4 SISMO sensor nodes and relays their commands, live preview and
 downloads to the ZUBoard or a PC.
 
-Status: step R3 (BLE central of one node: connect, link set-up, GET_VERSION, preview counted,
-reconnect). Relay protocol approved: [docs/relay_protocol.md](docs/relay_protocol.md). Plan in
-[docs/handoff.md](docs/handoff.md).
+Status: step R4 (USB relay: commands, live preview and downloads of one node through the
+receiver; log on a second USB port). Relay protocol approved:
+[docs/relay_protocol.md](docs/relay_protocol.md). Plan in [docs/handoff.md](docs/handoff.md).
 
 - Node firmware and protocol: [SISMO_node](https://github.com/denmotion-eng/SISMO_node).
 - Toolchain: nRF Connect SDK v3.4.3, board `xiao_ble`.
@@ -39,6 +39,9 @@ area kept by the Seeed UF2 bootloader).
 2. Copy `build/SISMO_receiver/zephyr/zephyr.uf2` onto it. The board reboots into the firmware
    and the drive disappears.
 
+Once the firmware runs, the host can open the drive without touching the board:
+`uv run tools/sismo_dl.py receiver --uf2` in SISMO_node (`R_ENTER_UF2`).
+
 Bootloader on our board (`INFO_UF2.TXT`): UF2 Bootloader 0.6.1, SoftDevice S140 7.3.0, which
 matches the board's flash layout (application at 0x27000).
 
@@ -46,10 +49,29 @@ Do not erase the chip over SWD: it would remove the UF2 bootloader.
 
 ## USB and log
 
-The firmware enumerates as one CDC-ACM serial port, VID/PID **0x2fe3 / 0x0005**, product
-"SISMO receiver" (Zephyr test VID, development only; the node uses 0x0004). The log is on that
-port (any baud rate). The log thread waits 4 s after boot before printing, so a terminal opened
-right after reset still sees the banner.
+The firmware enumerates as one USB device with two CDC-ACM serial ports, VID/PID
+**0x2fe3 / 0x0005**, product "SISMO receiver" (Zephyr test VID, development only; the node
+uses 0x0004):
+
+| Interface | Port | Use |
+| --- | --- | --- |
+| 0 | "SISMO relay" | Relay protocol ([docs/relay_protocol.md](docs/relay_protocol.md)), COBS frames |
+| 2 | "SISMO log" | Text log, any terminal, any baud rate |
+
+On Windows the relay port is the receiver port with no `x.N` location in pyserial (COM10 on
+the bench) and the log port shows `x.2` (COM11). On Linux: `/dev/serial/by-id/...-if00` and
+`-if02`. The log thread waits 4 s after boot before printing, so a terminal opened right after
+reset still sees the banner. With no terminal open, the log drops.
+
+PC tool (in SISMO_node, `tools/sismo_dl.py`):
+
+```powershell
+uv run tools/sismo_dl.py receiver                    # receiver version, status, nodes
+uv run tools/sismo_dl.py --receiver info             # any node command through it
+uv run tools/sismo_dl.py --receiver --node 1 preview --seconds 60
+uv run tools/sismo_dl.py --receiver download 6
+uv run tools/sismo_dl.py receiver --reboot | --uf2
+```
 
 The green LED flashes 100 ms once per second (heartbeat).
 

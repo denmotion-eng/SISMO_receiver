@@ -1,0 +1,460 @@
+/**
+ * @file    relay_core.c
+ * @brief   Relay protocol logic with no Zephyr dependency (step R4,
+ *          docs/relay_protocol.md). See relay_core.h.
+ *
+ * Style: BARR-C naming, MISRA-inspired subset.
+ */
+
+#include <errno.h>
+#include <string.h>
+
+#include "proto_defs.h"
+#include "proto_frame.h"
+#include "relay_core.h"
+#include "sismo_le.h"
+
+/* ---- Envelope ---------------------------------------------------------- */
+
+int32_t relay_env_parse(const uint8_t *env, size_t len, relay_env_t *out)
+{
+    proto_frame_t f;
+
+    if ((env == NULL) || (out == NULL) || (len < (1U + PROTO_REQ_OVERHEAD)))
+    {
+        return -EINVAL;
+    }
+    /* The frame's own len and CRC; the envelope length must match. */
+    if (proto_frame_parse_request(&env[1], len - 1U, &f) != PROTO_FRAME_OK)
+    {
+        return -EINVAL;
+    }
+    out->addr        = env[0];
+    out->frame       = &env[1];
+    out->frame_len   = (uint16_t)(len - 1U);
+    out->id          = f.id;
+    out->seq         = f.seq;
+    out->payload     = f.payload;
+    out->payload_len = f.payload_len;
+    return 0;
+}
+
+int32_t relay_env_encode(const uint8_t *env, size_t env_len, uint8_t *out,
+                         size_t cap, size_t *out_len)
+{
+    size_t n = 0U;
+
+    if ((env == NULL) || (out == NULL) || (out_len == NULL) ||
+        (env_len == 0U) || (cap < RELAY_WIRE_LEN(env_len)))
+    {
+        return -EINVAL;
+    }
+    out[0] = 0x00U;
+    if (proto_cobs_encode(env, env_len, &out[1], cap - 2U, &n) !=
+        PROTO_FRAME_OK)
+    {
+        return -EINVAL;
+    }
+    out[1U + n] = 0x00U;
+    *out_len    = n + 2U;
+    return 0;
+}
+
+int32_t relay_env_response(uint8_t addr, uint8_t id, uint8_t seq,
+                           uint8_t status, const uint8_t *payload,
+                           uint16_t payload_len, uint8_t *env, size_t cap,
+                           size_t *env_len)
+{
+    size_t flen = 0U;
+
+    if ((env == NULL) || (env_len == NULL) ||
+        ((payload == NULL) && (payload_len > 0U)) ||
+        (cap < (1U + (size_t)payload_len + PROTO_RSP_OVERHEAD)))
+    {
+        return -EINVAL;
+    }
+    env[0] = addr;
+    if (payload_len > 0U)
+    {
+        (void)memmove(&env[1U + PROTO_RSP_HDR_LEN], payload,
+                      (size_t)payload_len);
+    }
+    if (proto_frame_finish(&env[1], cap - 1U, id, seq, status, payload_len,
+                           &flen) != PROTO_FRAME_OK)
+    {
+        return -EINVAL;
+    }
+    *env_len = flen + 1U;
+    return 0;
+}
+
+/* ---- Routing rules ----------------------------------------------------- */
+
+bool relay_all_allowed(uint8_t id)
+{
+    bool ok;
+
+    /* Closed list (section 4.3): anything not named here is refused,
+     * including IDs added to the node protocol later. */
+    switch (id)
+    {
+        case PROTO_CMD_REC_START_ALL:
+        case PROTO_CMD_REC_STOP:
+        case PROTO_CMD_REC_STATUS:
+        case PROTO_CMD_GET_TIME:
+        case PROTO_CMD_SET_PREVIEW:
+        case PROTO_CMD_SET_RATE:
+        case PROTO_CMD_SET_RANGE:
+        case PROTO_CMD_GET_VERSION:
+        case PROTO_CMD_GET_BATTERY:
+        case PROTO_CMD_GET_ENVIRONMENT:
+        case PROTO_CMD_GET_RATE:
+        case PROTO_CMD_GET_RANGE:
+        case PROTO_CMD_GET_PREVIEW:
+        case PROTO_CMD_GET_IDENTITY:
+        case PROTO_CMD_SELF_TEST:
+        case PROTO_CMD_SESS_LIST:
+            ok = true;
+            break;
+        default:
+            ok = false;
+            break;
+    }
+    return ok;
+}
+
+uint8_t relay_check_node_request(const relay_env_t *env)
+{
+    uint8_t st = 0U;
+
+    if (env == NULL)
+    {
+        st = RELAY_ST_REFUSED;
+    }
+    else if ((env->id == (uint8_t)PROTO_CMD_SYNC_BEACON) ||
+             (env->frame_len > RELAY_REQ_MAX))
+    {
+        st = RELAY_ST_REFUSED;
+    }
+    else if ((env->addr == RELAY_ADDR_ALL) && !relay_all_allowed(env->id))
+    {
+        st = RELAY_ST_REFUSED;
+    }
+    else
+    {
+        /* forward */
+    }
+    return st;
+}
+
+/* ---- Requests in flight ------------------------------------------------ */
+
+static relay_track_entry_t *prv_track_find(relay_track_t *t, uint8_t node_id,
+                                           uint8_t id, uint8_t seq)
+{
+    relay_track_entry_t *found = NULL;
+    uint32_t             i;
+
+    for (i = 0U; (i < RELAY_TRACK_MAX) && (found == NULL); i++)
+    {
+        if (t->e[i].used && (t->e[i].node_id == node_id) &&
+            (t->e[i].id == id) && (t->e[i].seq == seq))
+        {
+            found = &t->e[i];
+        }
+    }
+    return found;
+}
+
+void relay_track_init(relay_track_t *t)
+{
+    if (t != NULL)
+    {
+        (void)memset(t, 0, sizeof(*t));
+    }
+}
+
+int32_t relay_track_add(relay_track_t *t, uint8_t node_id, uint8_t id,
+                        uint8_t seq, uint32_t now_ms)
+{
+    relay_track_entry_t *e;
+    uint32_t             i;
+
+    if (t == NULL)
+    {
+        return -EINVAL;
+    }
+    e = prv_track_find(t, node_id, id, seq);
+    for (i = 0U; (i < RELAY_TRACK_MAX) && (e == NULL); i++)
+    {
+        if (!t->e[i].used)
+        {
+            e = &t->e[i];
+        }
+    }
+    if (e == NULL)
+    {
+        return -ENOMEM;
+    }
+    e->used    = true;
+    e->node_id = node_id;
+    e->id      = id;
+    e->seq     = seq;
+    e->t_ms    = now_ms;
+    return 0;
+}
+
+bool relay_track_has(const relay_track_t *t, uint8_t node_id, uint8_t id,
+                     uint8_t seq)
+{
+    uint32_t i;
+    bool     has = false;
+
+    if (t == NULL)
+    {
+        return false;
+    }
+    for (i = 0U; (i < RELAY_TRACK_MAX) && !has; i++)
+    {
+        has = t->e[i].used && (t->e[i].node_id == node_id) &&
+              (t->e[i].id == id) && (t->e[i].seq == seq);
+    }
+    return has;
+}
+
+bool relay_track_take(relay_track_t *t, uint8_t node_id, uint8_t id,
+                      uint8_t seq)
+{
+    relay_track_entry_t *e;
+
+    if (t == NULL)
+    {
+        return false;
+    }
+    e = prv_track_find(t, node_id, id, seq);
+    if (e != NULL)
+    {
+        e->used = false;
+    }
+    return (e != NULL);
+}
+
+uint32_t relay_track_expire(relay_track_t *t, uint32_t now_ms)
+{
+    uint32_t i;
+    uint32_t n = 0U;
+
+    if (t == NULL)
+    {
+        return 0U;
+    }
+    for (i = 0U; i < RELAY_TRACK_MAX; i++)
+    {
+        /* Unsigned difference: correct across the 32-bit wrap. */
+        if (t->e[i].used && ((now_ms - t->e[i].t_ms) >= RELAY_INFLIGHT_MS))
+        {
+            t->e[i].used = false;
+            n++;
+        }
+    }
+    return n;
+}
+
+bool relay_track_pop_node(relay_track_t *t, uint8_t node_id,
+                          relay_track_entry_t *out)
+{
+    uint32_t i;
+
+    if ((t == NULL) || (out == NULL))
+    {
+        return false;
+    }
+    for (i = 0U; i < RELAY_TRACK_MAX; i++)
+    {
+        if (t->e[i].used && (t->e[i].node_id == node_id))
+        {
+            *out         = t->e[i];
+            t->e[i].used = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Download ---------------------------------------------------------- */
+
+void relay_dl_init(relay_dl_t *dl)
+{
+    if (dl != NULL)
+    {
+        dl->node_id = 0U;
+        dl->last_ms = 0U;
+    }
+}
+
+uint8_t relay_dl_check(const relay_dl_t *dl, uint8_t node_id)
+{
+    if ((dl != NULL) && (dl->node_id != 0U) && (dl->node_id != node_id))
+    {
+        return RELAY_ST_DL_ACTIVE;
+    }
+    return 0U;
+}
+
+void relay_dl_begin(relay_dl_t *dl, uint8_t node_id, uint32_t now_ms)
+{
+    if ((dl != NULL) && (relay_dl_check(dl, node_id) == 0U))
+    {
+        dl->node_id = node_id;
+        dl->last_ms = now_ms;
+    }
+}
+
+void relay_dl_response(relay_dl_t *dl, uint8_t node_id, uint8_t status,
+                       uint32_t now_ms)
+{
+    if ((dl == NULL) || (dl->node_id != node_id))
+    {
+        return;
+    }
+    if (status == (uint8_t)PROTO_ST_OK)
+    {
+        dl->last_ms = now_ms;
+    }
+    else
+    {
+        dl->node_id = 0U;
+    }
+}
+
+void relay_dl_chunk(relay_dl_t *dl, uint8_t node_id, uint32_t now_ms)
+{
+    if ((dl != NULL) && (dl->node_id == node_id))
+    {
+        dl->last_ms = now_ms;
+    }
+}
+
+void relay_dl_end(relay_dl_t *dl, uint8_t node_id)
+{
+    if ((dl != NULL) && (dl->node_id == node_id))
+    {
+        dl->node_id = 0U;
+    }
+}
+
+bool relay_dl_expire(relay_dl_t *dl, uint32_t now_ms)
+{
+    if ((dl != NULL) && (dl->node_id != 0U) &&
+        ((now_ms - dl->last_ms) >= RELAY_INFLIGHT_MS))
+    {
+        dl->node_id = 0U;
+        return true;
+    }
+    return false;
+}
+
+/* ---- Receiver payloads ------------------------------------------------- */
+
+static void prv_put_str8(uint8_t *out, const char *s)
+{
+    size_t n = 0U;
+
+    (void)memset(out, 0, 8U);
+    if (s != NULL)
+    {
+        while ((n < 8U) && (s[n] != '\0'))
+        {
+            out[n] = (uint8_t)s[n];
+            n++;
+        }
+    }
+}
+
+uint16_t relay_pack_version(const relay_version_t *v, uint8_t *out)
+{
+    if ((v == NULL) || (out == NULL))
+    {
+        return 0U;
+    }
+    out[0] = v->major;
+    out[1] = v->minor;
+    out[2] = v->patch;
+    out[3] = (uint8_t)RELAY_PROTOCOL_VERSION;
+    prv_put_str8(&out[4], v->extra);
+    prv_put_str8(&out[12], v->git_hash);
+    le_put_u16(&out[20], (uint16_t)RELAY_ENV_IN_MAX);
+    out[22] = (uint8_t)RELAY_MAX_NODES;
+    return (uint16_t)RELAY_VERSION_PAYLOAD_LEN;
+}
+
+uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
+                           size_t cap)
+{
+    size_t   need;
+    size_t   o = 0U;
+    uint32_t i;
+    const relay_node_entry_t *n;
+
+    if ((st == NULL) || (out == NULL) || (st->count > RELAY_MAX_NODES) ||
+        (st->dup_count > RELAY_MAX_DUPS))
+    {
+        return 0U;
+    }
+    need = 4U + ((size_t)st->count * RELAY_NODE_ENTRY_LEN) +
+           ((size_t)st->dup_count * RELAY_DUP_ENTRY_LEN);
+    if (cap < need)
+    {
+        return 0U;
+    }
+    out[o] = st->clock_state;
+    o++;
+    out[o] = st->scanning;
+    o++;
+    out[o] = st->count;
+    o++;
+    for (i = 0U; i < (uint32_t)st->count; i++)
+    {
+        n = &st->node[i];
+        out[o]      = n->slot;
+        out[o + 1U] = n->node_id;
+        out[o + 2U] = n->wheel;
+        out[o + 3U] = n->link_state;
+        (void)memcpy(&out[o + 4U], n->bt_addr, 6U);
+        out[o + 10U] = n->bt_addr_type;
+        out[o + 11U] = (uint8_t)n->rssi_dbm;
+        le_put_u16(&out[o + 12U], n->interval_1250us);
+        out[o + 14U] = n->phy;
+        le_put_u16(&out[o + 15U], n->att_mtu);
+        le_put_u32(&out[o + 17U], n->events_forwarded);
+        le_put_u32(&out[o + 21U], n->events_dropped);
+        out[o + 25U] = 0U;
+        o += RELAY_NODE_ENTRY_LEN;
+    }
+    out[o] = st->dup_count;
+    o++;
+    for (i = 0U; i < (uint32_t)st->dup_count; i++)
+    {
+        out[o] = st->dup[i].node_id;
+        (void)memcpy(&out[o + 1U], st->dup[i].bt_addr, 6U);
+        out[o + 7U] = st->dup[i].bt_addr_type;
+        o += RELAY_DUP_ENTRY_LEN;
+    }
+    return (uint16_t)o;
+}
+
+uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
+                               uint8_t link_state, uint8_t reason,
+                               uint8_t wheel, uint8_t *out)
+{
+    if (out == NULL)
+    {
+        return 0U;
+    }
+    out[0] = node_id;
+    out[1] = slot;
+    out[2] = link_state;
+    out[3] = reason;
+    out[4] = wheel;
+    return (uint16_t)RELAY_NODE_STATE_LEN;
+}

@@ -2,10 +2,10 @@
  * @file    main.c
  * @brief   SISMO receiver firmware entry point.
  *
- * Logs over the USB CDC-ACM console (board_cdc_acm_uart) and blinks the
- * heartbeat LED (step R1). BLE central of one SISMO node (step R3,
- * central.c). One status line every CONFIG_SISMO_STATUS_PERIOD_S seconds,
- * with the link and its event counters.
+ * Blinks the heartbeat LED (step R1). BLE central of one SISMO node (step
+ * R3, central.c). USB relay to the host on the first CDC-ACM port, log on
+ * the second (step R4, relay.c). One status line every
+ * CONFIG_SISMO_STATUS_PERIOD_S seconds, with the link and relay counters.
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -19,25 +19,35 @@
 
 #include "central.h"
 #include "heartbeat.h"
+#include "relay.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 static void prv_status_log(void)
 {
     central_stats_t s;
+    relay_stats_t   r;
 
     central_get_stats(&s);
+    relay_get_stats(&r);
     if (!s.ready)
     {
         LOG_INF("alive, uptime %u s, no node ready (%u connections so far)",
                 (uint32_t)(k_uptime_get() / 1000), s.connects);
-        return;
     }
-    LOG_INF("alive, uptime %u s, node %u: %u responses, preview %u events "
-            "%u B (%u lost), bulk %u events %u B, %u bad frames",
-            (uint32_t)(k_uptime_get() / 1000), (uint32_t)s.node_id,
-            s.responses, s.preview_events, s.preview_bytes, s.preview_gaps,
-            s.bulk_events, s.bulk_bytes, s.bad_frames);
+    else
+    {
+        LOG_INF("alive, uptime %u s, node %u: %u responses, preview %u "
+                "events %u B (%u lost), bulk %u events %u B, %u bad frames",
+                (uint32_t)(k_uptime_get() / 1000), (uint32_t)s.node_id,
+                s.responses, s.preview_events, s.preview_bytes,
+                s.preview_gaps, s.bulk_events, s.bulk_bytes, s.bad_frames);
+    }
+    LOG_INF("relay: host %u frames (%u bad), %u to nodes, %u answered here; "
+            "%u events forwarded, dropped: preview %u, bulk %u, "
+            "responses %u", r.host_frames, r.host_bad, r.to_node,
+            r.relay_answers, r.events_forwarded, r.preview_dropped,
+            r.bulk_dropped, r.responses_dropped);
 }
 
 /** Main loop ticks between two status lines. */
@@ -65,7 +75,14 @@ int main(void)
         led_ok = false;
     }
 
-    rc = central_init();
+    /* USB first: the log port comes up with the relay port. */
+    rc = relay_init();
+    if (rc != 0)
+    {
+        LOG_ERR("USB relay init failed (%d)", rc);
+    }
+
+    rc = central_init(relay_central_cb());
     if (rc != 0)
     {
         LOG_ERR("BLE central init failed (%d)", rc);

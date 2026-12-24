@@ -1,15 +1,34 @@
 /*
  * SISMO receiver: XIAO nRF52840 (board xiao_ble).
  *
- * The board already provides the USB CDC-ACM UART used as console and log
- * (board_cdc_acm_uart, boards/common/usb/cdc_acm_serial.dtsi) and the RGB
- * LED as led0 (red), led1 (green), led2 (blue).
+ * The board provides the RGB LED as led0 (red), led1 (green), led2 (blue),
+ * and a USB CDC-ACM UART used as console and log (board_cdc_acm_uart,
+ * boards/common/usb/cdc_acm_serial.dtsi). Step R4 adds the relay port.
  */
 
 / {
 	aliases {
 		/* Heartbeat: green LED. Pins are named here only. */
 		heartbeat-led = &led1;
+	};
+
+	chosen {
+		sismo,relay-uart = &sismo_relay;
+	};
+};
+
+/* Two CDC-ACM ports on one USB device (relay_protocol.md 8, RP-7). The
+ * interface numbers come from the order src/relay/usb_device.c registers
+ * them in: relay on interface 0, log on interface 2. */
+&zephyr_udc0 {
+	/* Relay protocol: SISMO copy of the class (sismo_cdc_acm.c). The FIFO
+	 * holds 16 node events of 500 wire bytes; the relay has its own ring
+	 * in front of it (relay_usb.c). */
+	sismo_relay: sismo_relay_uart {
+		compatible = "sismo,cdc-acm-uart";
+		label = "SISMO relay";
+		tx-fifo-size = <8192>;
+		rx-fifo-size = <1024>;
 	};
 };
 
@@ -18,5 +37,6 @@
  * 1024-byte TX FIFO the CDC-ACM class discarded the end of it. No flow
  * control: with no terminal open, the log must drop, not block. */
 &board_cdc_acm_uart {
+	label = "SISMO log";
 	tx-fifo-size = <4096>;
 };

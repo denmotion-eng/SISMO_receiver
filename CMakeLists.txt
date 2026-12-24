@@ -8,6 +8,7 @@ target_include_directories(app PRIVATE
     src/common
     src/protocol
     src/central
+    src/relay
 )
 
 target_sources(app PRIVATE
@@ -18,4 +19,17 @@ target_sources(app PRIVATE
     src/protocol/node_version.c
     src/central/node_name.c
     src/central/central.c
+    src/relay/relay_core.c
+    src/relay/relay.c
+    src/relay/relay_usb.c
+    src/relay/usb_device.c
 )
+
+# SISMO copy of the USB CDC ACM class (Apache-2.0, from Zephyr, through
+# SISMO_node); it uses the stack's private usbd_msg.h like the upstream
+# class does.
+if(CONFIG_SISMO_CDC_ACM)
+    target_sources(app PRIVATE src/relay/sismo_cdc_acm.c)
+    target_include_directories(app PRIVATE
+        ${ZEPHYR_BASE}/subsys/usb/device_next)
+endif()

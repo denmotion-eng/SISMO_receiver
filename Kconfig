@@ -18,6 +18,51 @@ config SISMO_STATUS_PERIOD_S
 	  The main loop logs one "alive" line with the uptime this often, so the
 	  USB log can be checked without any other activity.
 
+# From SISMO_node Kconfig (commit 80ccfcf), receiver defaults.
+config SISMO_CDC_ACM
+	bool "SISMO copy of the USB CDC ACM class"
+	depends on SERIAL
+	depends on USB_DEVICE_STACK_NEXT
+	depends on DT_HAS_SISMO_CDC_ACM_UART_ENABLED
+	select SERIAL_HAS_DRIVER
+	select SERIAL_SUPPORT_INTERRUPT
+	select RING_BUFFER
+	select UART_INTERRUPT_DRIVEN
+	default y
+	help
+	  Local copy of Zephyr's CDC ACM class with large bulk IN transfers
+	  (src/relay/sismo_cdc_acm.c), for the relay port. The log port keeps
+	  Zephyr's own class (CONFIG_USBD_CDC_ACM_CLASS).
+
+if SISMO_CDC_ACM
+
+config SISMO_USB_VID
+	hex "USB vendor ID"
+	default 0x2fe3
+	help
+	  0x2fe3 is the Zephyr Project test VID, development only. PID 0x0005,
+	  not the node's 0x0004, so the PC tool never takes the receiver for
+	  a node. Production IDs are deferred (handoff section 7).
+
+config SISMO_USB_PID
+	hex "USB product ID"
+	default 0x0005
+
+config SISMO_USB_MANUFACTURER
+	string "USB manufacturer string"
+	default "SISMO"
+
+config SISMO_USB_PRODUCT
+	string "USB product string"
+	default "SISMO receiver"
+
+config SISMO_USB_MAX_POWER
+	int "USB bMaxPower in 2 mA units"
+	default 125
+	range 0 250
+
+endif # SISMO_CDC_ACM
+
 endmenu
 
 source "Kconfig.zephyr"

@@ -1,0 +1,270 @@
+/**
+ * @file    relay_core.h
+ * @brief   Relay protocol logic with no Zephyr dependency (step R4):
+ *          envelope parse and encode, routing rules, the table of requests
+ *          in flight, the download tracker, and the receiver's response
+ *          payloads (docs/relay_protocol.md). Host-tested on native_sim.
+ *
+ * Envelope on the USB line: 00 | COBS( addr u8 | node frame ) | 00.
+ */
+
+#ifndef RELAY_CORE_H
+#define RELAY_CORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Addresses (section 2.1) ------------------------------------------- */
+
+#define RELAY_ADDR_RECEIVER     (0x00U)
+#define RELAY_ADDR_ALL          (0xFFU)
+
+/* ---- Relay status codes (section 3) ------------------------------------ */
+
+#define RELAY_ST_NO_NODE        (0x20U)
+#define RELAY_ST_NODE_LOST      (0x21U)
+#define RELAY_ST_RELAY_FULL     (0x22U)
+#define RELAY_ST_REFUSED        (0x23U)
+#define RELAY_ST_DL_ACTIVE      (0x24U)
+
+/* ---- Receiver commands and events (section 5) -------------------------- */
+
+#define RELAY_CMD_R_GET_VERSION (0x80U)
+#define RELAY_CMD_R_GET_STATUS  (0x81U)
+#define RELAY_CMD_R_SCAN        (0x82U)
+#define RELAY_CMD_R_GET_NODES   (0x83U)
+#define RELAY_CMD_R_SET_NODES   (0x84U)
+#define RELAY_CMD_R_SET_TIME    (0x85U)
+#define RELAY_CMD_R_GET_TIME    (0x86U)
+#define RELAY_CMD_R_REBOOT      (0x8EU)
+#define RELAY_CMD_R_ENTER_UF2   (0x8FU)
+
+#define RELAY_EVT_R_NODE_STATE  (0xF0U)
+#define RELAY_EVT_R_SCAN_RESULT (0xF1U)
+
+#define RELAY_PROTOCOL_VERSION  (1U)
+
+/* ---- Sizes (section 2.2) ----------------------------------------------- */
+
+/** Largest request frame to a node (its Command characteristic). */
+#define RELAY_REQ_MAX           (64U)
+/** Largest host -> receiver envelope. */
+#define RELAY_ENV_IN_MAX        (RELAY_REQ_MAX + 1U)
+/** Receiver input buffer: a longer envelope is dropped. */
+#define RELAY_RX_BUF            (520U)
+/** Largest receiver -> host frame and envelope. */
+#define RELAY_FRAME_OUT_MAX     (512U)
+#define RELAY_ENV_OUT_MAX       (RELAY_FRAME_OUT_MAX + 1U)
+/** Wire bytes for an envelope of n bytes: COBS plus two delimiters. */
+#define RELAY_WIRE_LEN(n)       ((n) + ((n) / 254U) + 1U + 2U)
+
+/** A request in flight, or a download, is forgotten after this long. */
+#define RELAY_INFLIGHT_MS       (5000U)
+/** Requests in flight, all nodes together. */
+#define RELAY_TRACK_MAX         (16U)
+
+/** R_GET_STATUS: node entry and duplicate entry sizes. */
+#define RELAY_NODE_ENTRY_LEN    (26U)
+#define RELAY_DUP_ENTRY_LEN     (8U)
+#define RELAY_MAX_NODES         (4U)
+#define RELAY_MAX_DUPS          (4U)
+
+/* ---- Envelope ---------------------------------------------------------- */
+
+/** A parsed host -> receiver envelope. frame points into the input. */
+typedef struct
+{
+    uint8_t        addr;
+    const uint8_t *frame;
+    uint16_t       frame_len;
+    uint8_t        id;
+    uint8_t        seq;
+    const uint8_t *payload;
+    uint16_t       payload_len;
+} relay_env_t;
+
+/**
+ * Parse a decoded host -> receiver envelope: addr, then one request frame
+ * whose len field is the rest of the envelope and whose CRC is good.
+ * @return 0, or -EINVAL (dropped without a reply).
+ */
+int32_t relay_env_parse(const uint8_t *env, size_t len, relay_env_t *out);
+
+/**
+ * Write 00 | COBS(env) | 00 into out.
+ * @return 0, or -EINVAL if out is too small.
+ */
+int32_t relay_env_encode(const uint8_t *env, size_t env_len, uint8_t *out,
+                         size_t cap, size_t *out_len);
+
+/**
+ * Build an envelope holding a response frame from the receiver: addr, then
+ * | len | id | seq | status | payload | crc |. The payload is copied.
+ * @return 0, or -EINVAL if it does not fit.
+ */
+int32_t relay_env_response(uint8_t addr, uint8_t id, uint8_t seq,
+                           uint8_t status, const uint8_t *payload,
+                           uint16_t payload_len, uint8_t *env, size_t cap,
+                           size_t *env_len);
+
+/* ---- Routing rules (sections 3 and 4.3) -------------------------------- */
+
+/** True if a command to every node (addr 0xFF) is allowed (closed list). */
+bool relay_all_allowed(uint8_t id);
+
+/**
+ * Check a host request to a node or to every node.
+ * @return 0 to forward, or RELAY_ST_REFUSED (SYNC_BEACON, longer than 64
+ *         bytes, or not allowed to 0xFF).
+ */
+uint8_t relay_check_node_request(const relay_env_t *env);
+
+/* ---- Requests in flight (section 4.1) ---------------------------------- */
+
+typedef struct
+{
+    bool     used;
+    uint8_t  node_id;
+    uint8_t  id;
+    uint8_t  seq;
+    uint32_t t_ms;
+} relay_track_entry_t;
+
+typedef struct
+{
+    relay_track_entry_t e[RELAY_TRACK_MAX];
+} relay_track_t;
+
+void relay_track_init(relay_track_t *t);
+
+/**
+ * Add a host request sent to a node. A retry of the same (node, id, seq)
+ * refreshes its time instead of taking a second entry.
+ * @return 0, or -ENOMEM if the table is full.
+ */
+int32_t relay_track_add(relay_track_t *t, uint8_t node_id, uint8_t id,
+                        uint8_t seq, uint32_t now_ms);
+
+/** True if (node, id, seq) is in flight. */
+bool relay_track_has(const relay_track_t *t, uint8_t node_id, uint8_t id,
+                     uint8_t seq);
+
+/** A response arrived: remove its entry. @return true if it was there. */
+bool relay_track_take(relay_track_t *t, uint8_t node_id, uint8_t id,
+                      uint8_t seq);
+
+/** Forget entries older than RELAY_INFLIGHT_MS. @return how many. */
+uint32_t relay_track_expire(relay_track_t *t, uint32_t now_ms);
+
+/**
+ * The node's link dropped: remove one of its entries into *out.
+ * Call until it returns false; each entry gets a NODE_LOST response.
+ */
+bool relay_track_pop_node(relay_track_t *t, uint8_t node_id,
+                          relay_track_entry_t *out);
+
+/* ---- Download (section 4.4) -------------------------------------------- */
+
+typedef struct
+{
+    uint8_t  node_id;      /**< 0: no download */
+    uint32_t last_ms;      /**< Request, response or last chunk */
+} relay_dl_t;
+
+void relay_dl_init(relay_dl_t *dl);
+
+/** SESS_READ to node_id: 0 to forward, or RELAY_ST_DL_ACTIVE. */
+uint8_t relay_dl_check(const relay_dl_t *dl, uint8_t node_id);
+
+/** SESS_READ forwarded to node_id: the download is taken by that node. */
+void relay_dl_begin(relay_dl_t *dl, uint8_t node_id, uint32_t now_ms);
+
+/** A SESS_READ response from node_id; not OK ends the download. */
+void relay_dl_response(relay_dl_t *dl, uint8_t node_id, uint8_t status,
+                       uint32_t now_ms);
+
+/** A BULK_DATA chunk from node_id. */
+void relay_dl_chunk(relay_dl_t *dl, uint8_t node_id, uint32_t now_ms);
+
+/** BULK_END, or the node's link dropped. */
+void relay_dl_end(relay_dl_t *dl, uint8_t node_id);
+
+/** End a download quiet for RELAY_INFLIGHT_MS. @return true if ended. */
+bool relay_dl_expire(relay_dl_t *dl, uint32_t now_ms);
+
+/* ---- Receiver payloads (section 5) ------------------------------------- */
+
+/** R_GET_VERSION response fields. Strings are copied, cut to 8 bytes. */
+typedef struct
+{
+    uint8_t     major;
+    uint8_t     minor;
+    uint8_t     patch;
+    const char *extra;
+    const char *git_hash;
+} relay_version_t;
+
+#define RELAY_VERSION_PAYLOAD_LEN (23U)
+
+/** @return payload length (23). out holds at least 23 bytes. */
+uint16_t relay_pack_version(const relay_version_t *v, uint8_t *out);
+
+/** One R_GET_STATUS node entry (26 bytes on the wire). */
+typedef struct
+{
+    uint8_t  slot;
+    uint8_t  node_id;
+    uint8_t  wheel;
+    uint8_t  link_state;      /**< 0 connecting, 1 setting up, 2 ready */
+    uint8_t  bt_addr[6];      /**< Little-endian, as Zephyr gives it */
+    uint8_t  bt_addr_type;    /**< 0 public, 1 random */
+    int8_t   rssi_dbm;
+    uint16_t interval_1250us;
+    uint8_t  phy;             /**< TX low nibble, RX high nibble */
+    uint16_t att_mtu;
+    uint32_t events_forwarded;
+    uint32_t events_dropped;
+} relay_node_entry_t;
+
+typedef struct
+{
+    uint8_t node_id;
+    uint8_t bt_addr[6];
+    uint8_t bt_addr_type;
+} relay_dup_entry_t;
+
+typedef struct
+{
+    uint8_t                   clock_state;
+    uint8_t                   scanning;
+    uint8_t                   count;
+    relay_node_entry_t        node[RELAY_MAX_NODES];
+    uint8_t                   dup_count;
+    relay_dup_entry_t         dup[RELAY_MAX_DUPS];
+} relay_status_t;
+
+/**
+ * Pack the R_GET_STATUS response.
+ * @return payload length, or 0 if count or dup_count is too large or cap
+ *         is too small.
+ */
+uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
+                           size_t cap);
+
+#define RELAY_NODE_STATE_LEN    (5U)
+
+/** R_NODE_STATE payload (5 bytes). */
+uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
+                               uint8_t link_state, uint8_t reason,
+                               uint8_t wheel, uint8_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RELAY_CORE_H */

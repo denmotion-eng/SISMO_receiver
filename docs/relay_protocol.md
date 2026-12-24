@@ -249,8 +249,8 @@ settings (section 6). An empty list means any SISMO node with a `node_id` from 1
 
 **`R_ENTER_UF2`**: reboots into the UF2 bootloader, as a double-tap on reset does, so the ZUBoard
 or the PC can update the receiver without touching it (**RP-6**). The Adafruit bootloader enters
-UF2 mode when the application writes 0x57 to `GPREGRET` before resetting; to be checked on our
-board in R4.
+UF2 mode when the application writes 0x57 to `GPREGRET` before resetting; checked on our board
+in R4 (the `XIAO-SENSE` drive appears).
 
 ### 5.1 Receiver events
 

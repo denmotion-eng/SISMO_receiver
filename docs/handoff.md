@@ -1,7 +1,8 @@
 # Handoff — SISMO receiver firmware (XIAO nRF52840)
 
 **Status: approved by Denis (2026-12-23). R1 done (`bbff55e`); R2 done, relay protocol
-approved v1 (`docs/relay_protocol.md`); R3 done (BLE central, one node). Next: R4.**
+approved v1 (`docs/relay_protocol.md`); R3 done (BLE central, one node); R4 done (USB
+relay, one node). Next: R5.**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
@@ -115,6 +116,25 @@ Steps are numbered R1… so they are not confused with the node's steps.
    class copy (`sismo_cdc_acm.c`); the log moves to a second port. Check
    `R_ENTER_UF2` on the board. Measure the preview loss, the USB rate and
    the download rate through the receiver.
+   **Measured (2026-12-23, DK node 1, PC tool `--receiver`, SISMO_node
+   `c95dd6b`):** relay on interface 0, log on interface 2, as RP-7. Node
+   commands pass unchanged (`info`, `list`, `status`). Preview 60 s: 289
+   events, 0 lost, 1,410 B/s, none dropped in the receiver. Download of a
+   1.2 MB session (293 blocks): 143 kB/s, every block good, no re-reads,
+   so no slower than the PC straight over BLE (131–142 kB/s); BLE is the
+   limit (the node took a 15 ms interval during it). USB carried that with
+   0 bulk events dropped; its own ceiling is not measured (nothing on the
+   board sends faster). `NO_NODE`, `RELAY_REFUSED` to 0xFF and
+   `R_ENTER_UF2` (GPREGRET 0x57, the UF2 drive appears) checked on the
+   board. Build: flash 222,056 B, RAM 82,692 B. Implemented now:
+   `R_GET_VERSION`, `R_GET_STATUS`, `R_REBOOT`, `R_ENTER_UF2`; `R_SCAN`,
+   the node list and the clock answer `UNSUPPORTED` until R5 and R6;
+   `R_GET_STATUS` gives the advertising RSSI and wheel 0 until R5. One
+   difference from section 4.1: a host request with the same `(id, seq)`
+   as the receiver's own `GET_VERSION` gets `RELAY_FULL` instead of being
+   held (only possible right after connecting). The receiver's copy of
+   `sismo_cdc_acm.c` renames its two ring buffers, which clashed with
+   Zephyr's class (log port); proposed to SISMO_node (its handoff §11).
 5. **R5 — Several nodes.** Up to 4 connections, a node table (slot, node ID,
    wheel, link state), connection intervals chosen so 4 previews and one
    download fit. With one DK, test reconnects and the table; test 4 nodes

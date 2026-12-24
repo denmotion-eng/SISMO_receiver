@@ -1,6 +1,7 @@
 /**
  * @file    central.c
- * @brief   BLE central of the SISMO nodes (step R3: one node).
+ * @brief   BLE central of the SISMO nodes (step R3: one node; step R4:
+ *          frames to and from the relay).
  *
  * Flow per link:
  *   scan (passive) -> a "SISMO-<id>" advertiser, id 1-254 -> connect
@@ -16,9 +17,15 @@
  * selects nodes by name; the service is confirmed by discovery, and a
  * device without it is disconnected.
  *
+ * Relay (R4): every node frame but the answers to the receiver's own
+ * GET_VERSION goes to the relay's frame hook; central_send() writes host
+ * requests to the node. The receiver's own seq avoids the host's requests
+ * in flight (relay_protocol.md 4.1).
+ *
  * Threads: scan, connection and GATT callbacks run in the Bluetooth host
- * threads; GET_VERSION and scan restarts run on the system workqueue.
- * s_lock guards the link's connection pointer, version state and stats.
+ * threads; GET_VERSION and scan restarts run on the system workqueue;
+ * central_send() and the queries run in the relay thread. s_lock guards the
+ * link's connection pointer, version state and stats.
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -73,14 +80,6 @@ LOG_MODULE_REGISTER(central, LOG_LEVEL_INF);
 
 typedef enum
 {
-    CH_RESPONSE = 0,
-    CH_PREVIEW  = 1,
-    CH_BULK     = 2,
-    CH_COUNT    = 3
-} central_ch_t;
-
-typedef enum
-{
     LINK_IDLE       = 0,   /* no connection object         */
     LINK_CONNECTING = 1,   /* bt_conn_le_create() running  */
     LINK_SETUP      = 2,   /* MTU, discovery, subscribing  */
@@ -93,12 +92,13 @@ typedef struct
     link_state_t                   state;
     uint8_t                        node_id;
     int8_t                         rssi;
+    bt_addr_le_t                   addr;
     uint16_t                       cmd_handle;
     uint8_t                        subscribed;
     struct bt_gatt_exchange_params mtu_params;
-    struct bt_gatt_subscribe_params sub[CH_COUNT];
-    bool                           ev_seq_valid[CH_COUNT];
-    uint8_t                        ev_seq[CH_COUNT];
+    struct bt_gatt_subscribe_params sub[CENTRAL_CH_COUNT];
+    bool                           ev_seq_valid[CENTRAL_CH_COUNT];
+    uint8_t                        ev_seq[CENTRAL_CH_COUNT];
     uint8_t                        next_seq;
     bool                           ver_pending;
     uint8_t                        ver_seq;
@@ -124,11 +124,11 @@ static const struct bt_uuid_128 s_uuid_prev =
 static const struct bt_uuid_128 s_uuid_bulk =
     BT_UUID_INIT_128(CENTRAL_UUID(5U));
 
-static const struct bt_uuid *const s_uuid_ch[CH_COUNT] = {
+static const struct bt_uuid *const s_uuid_ch[CENTRAL_CH_COUNT] = {
     &s_uuid_rsp.uuid, &s_uuid_prev.uuid, &s_uuid_bulk.uuid
 };
 
-static const char *const s_ch_name[CH_COUNT] = {
+static const char *const s_ch_name[CENTRAL_CH_COUNT] = {
     "Response", "Preview", "Bulk"
 };
 
@@ -143,6 +143,7 @@ static const struct bt_le_conn_param s_conn_param =
     BT_LE_CONN_PARAM_INIT(CENTRAL_INT_MIN, CENTRAL_INT_MAX,
                           CENTRAL_LATENCY, CENTRAL_TIMEOUT);
 
+static const central_cb_t     *s_cb;
 static struct k_spinlock       s_lock;
 static central_link_t          s_link;
 static central_stats_t         s_stats;     /* under s_lock */
@@ -286,6 +287,7 @@ static void prv_device_found(const bt_addr_le_t *addr, int8_t rssi,
     s_link.state   = LINK_CONNECTING;
     s_link.node_id = ad.node_id;
     s_link.rssi    = rssi;
+    bt_addr_le_copy(&s_link.addr, addr);
     LOG_INF("found SISMO-%u at %s, RSSI %d dBm: connecting",
             (unsigned int)ad.node_id, addr_str, (int)rssi);
 
@@ -331,7 +333,7 @@ static void prv_ver_work(struct k_work *work)
     size_t           len  = 0U;
     struct bt_conn  *conn = prv_conn_get();
     k_spinlock_key_t key;
-    uint8_t          seq;
+    uint8_t          seq  = 0U;
     int              rc;
 
     (void)work;
@@ -339,13 +341,25 @@ static void prv_ver_work(struct k_work *work)
     {
         return;
     }
+    /* First try: a seq the host has no GET_VERSION in flight with
+     * (relay_protocol.md 4.1). Asked outside the lock: the hook locks. */
+    if (!s_link.ver_pending)
+    {
+        seq = s_link.next_seq;
+        while ((s_cb != NULL) && (s_cb->seq_busy != NULL) &&
+               s_cb->seq_busy(s_link.node_id,
+                              (uint8_t)PROTO_CMD_GET_VERSION, seq))
+        {
+            seq++;
+        }
+        s_link.next_seq = seq + 1U;
+    }
     key = k_spin_lock(&s_lock);
     if (!s_link.ver_pending)
     {
         s_link.ver_pending = true;
         s_link.ver_tries   = 0U;
-        s_link.ver_seq     = s_link.next_seq;
-        s_link.next_seq++;
+        s_link.ver_seq     = seq;
     }
     else if (s_link.ver_tries >= CENTRAL_REQ_TRIES)
     {
@@ -411,10 +425,14 @@ static void prv_on_response(const uint8_t *data, uint16_t length)
 
     if (!mine)
     {
-        LOG_INF("node %u: response id 0x%02x seq %u status 0x%02x, "
-                "%u payload bytes", (unsigned int)s_link.node_id,
-                (unsigned int)f.id, (unsigned int)f.seq,
-                (unsigned int)f.status, (unsigned int)f.payload_len);
+        /* A host request's answer: to the relay, unchanged. */
+        LOG_DBG("node %u: response id 0x%02x seq %u status 0x%02x",
+                (unsigned int)s_link.node_id, (unsigned int)f.id,
+                (unsigned int)f.seq, (unsigned int)f.status);
+        if ((s_cb != NULL) && (s_cb->frame != NULL))
+        {
+            s_cb->frame(s_link.node_id, CENTRAL_CH_RESPONSE, data, length);
+        }
         return;
     }
     (void)k_work_cancel_delayable(&s_ver_work);
@@ -458,7 +476,7 @@ static uint8_t prv_notify(struct bt_conn *conn,
         return BT_GATT_ITER_STOP;
     }
     ch = (central_ch_t)(params - &s_link.sub[0]);
-    if ((ch >= CH_COUNT) || (length < CENTRAL_FRAME_MIN))
+    if ((ch >= CENTRAL_CH_COUNT) || (length < CENTRAL_FRAME_MIN))
     {
         key = k_spin_lock(&s_lock);
         s_stats.bad_frames++;
@@ -466,7 +484,7 @@ static uint8_t prv_notify(struct bt_conn *conn,
         return BT_GATT_ITER_CONTINUE;
     }
 
-    if (ch == CH_RESPONSE)
+    if (ch == CENTRAL_CH_RESPONSE)
     {
         key = k_spin_lock(&s_lock);
         s_stats.responses++;
@@ -475,20 +493,20 @@ static uint8_t prv_notify(struct bt_conn *conn,
         return BT_GATT_ITER_CONTINUE;
     }
 
-    /* Events: count them, and the seq gaps of each stream. The CRC is
-     * not checked here: R4 forwards them to the host, which checks it. */
+    /* Events: count them, and the seq gaps of each stream, then forward
+     * them unchanged. The CRC is not checked here: the host checks it. */
     key = k_spin_lock(&s_lock);
     if (s_link.ev_seq_valid[ch])
     {
         gap = (uint8_t)(frame[3] - s_link.ev_seq[ch] - 1U);
-        if ((ch == CH_PREVIEW) && (gap != 0U))
+        if ((ch == CENTRAL_CH_PREVIEW) && (gap != 0U))
         {
             s_stats.preview_gaps += (uint32_t)gap;
         }
     }
     s_link.ev_seq[ch]       = frame[3];
     s_link.ev_seq_valid[ch] = true;
-    if (ch == CH_PREVIEW)
+    if (ch == CENTRAL_CH_PREVIEW)
     {
         s_stats.preview_events++;
         s_stats.preview_bytes += (uint32_t)length;
@@ -499,6 +517,10 @@ static uint8_t prv_notify(struct bt_conn *conn,
         s_stats.bulk_bytes += (uint32_t)length;
     }
     k_spin_unlock(&s_lock, key);
+    if ((s_cb != NULL) && (s_cb->frame != NULL))
+    {
+        s_cb->frame(s_link.node_id, ch, frame, length);
+    }
     return BT_GATT_ITER_CONTINUE;
 }
 
@@ -508,7 +530,7 @@ static void prv_subscribed(struct bt_conn *conn, uint8_t err,
     central_ch_t     ch = (central_ch_t)(params - &s_link.sub[0]);
     k_spinlock_key_t key;
 
-    if ((err != 0U) || (ch >= CH_COUNT))
+    if ((err != 0U) || (ch >= CENTRAL_CH_COUNT))
     {
         LOG_ERR("subscribe failed (ATT 0x%02x)", (unsigned int)err);
         prv_disconnect(conn, "subscribe failed");
@@ -521,7 +543,7 @@ static void prv_subscribed(struct bt_conn *conn, uint8_t err,
     s_link.subscribed++;
     LOG_INF("node %u: %s notifications on", (unsigned int)s_link.node_id,
             s_ch_name[ch]);
-    if (s_link.subscribed == (uint8_t)CH_COUNT)
+    if (s_link.subscribed == (uint8_t)CENTRAL_CH_COUNT)
     {
         s_link.state = LINK_READY;
         key = k_spin_lock(&s_lock);
@@ -531,6 +553,10 @@ static void prv_subscribed(struct bt_conn *conn, uint8_t err,
         LOG_INF("node %u ready", (unsigned int)s_link.node_id);
         prv_log_link(conn);
         prv_ensure_2m(conn);
+        if ((s_cb != NULL) && (s_cb->link != NULL))
+        {
+            s_cb->link(s_link.node_id, 0U, true, 0U);
+        }
         (void)k_work_reschedule(&s_ver_work, K_NO_WAIT);
     }
 }
@@ -589,8 +615,8 @@ static int prv_find_chrc(struct bt_gatt_dm *dm, const struct bt_uuid *uuid,
 static void prv_dm_completed(struct bt_gatt_dm *dm, void *context)
 {
     struct bt_conn *conn = bt_gatt_dm_conn_get(dm);
-    uint16_t        value[CH_COUNT];
-    uint16_t        ccc[CH_COUNT];
+    uint16_t        value[CENTRAL_CH_COUNT];
+    uint16_t        ccc[CENTRAL_CH_COUNT];
     uint16_t        cmd = 0U;
     int             rc;
     uint32_t        i;
@@ -598,7 +624,7 @@ static void prv_dm_completed(struct bt_gatt_dm *dm, void *context)
     (void)context;
     rc = prv_find_chrc(dm, &s_uuid_cmd.uuid,
                        BT_GATT_CHRC_WRITE_WITHOUT_RESP, &cmd, NULL);
-    for (i = 0U; (rc == 0) && (i < (uint32_t)CH_COUNT); i++)
+    for (i = 0U; (rc == 0) && (i < (uint32_t)CENTRAL_CH_COUNT); i++)
     {
         rc = prv_find_chrc(dm, s_uuid_ch[i], BT_GATT_CHRC_NOTIFY, &value[i],
                            &ccc[i]);
@@ -618,7 +644,7 @@ static void prv_dm_completed(struct bt_gatt_dm *dm, void *context)
     s_link.subscribed = 0U;
     LOG_INF("node %u: SISMO service found (Command handle 0x%04x)",
             (unsigned int)s_link.node_id, (unsigned int)cmd);
-    for (i = 0U; i < (uint32_t)CH_COUNT; i++)
+    for (i = 0U; i < (uint32_t)CENTRAL_CH_COUNT; i++)
     {
         rc = prv_subscribe(conn, (central_ch_t)i, value[i], ccc[i]);
         if (rc != 0)
@@ -721,6 +747,7 @@ static void prv_connected(struct bt_conn *conn, uint8_t err)
 static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
 {
     k_spinlock_key_t key;
+    bool             was_ready = (s_link.state == LINK_READY);
 
     if (conn != s_link.conn)
     {
@@ -736,6 +763,10 @@ static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
     k_spin_unlock(&s_lock, key);
     s_link.state      = LINK_IDLE;
     s_link.subscribed = 0U;
+    if (was_ready && (s_cb != NULL) && (s_cb->link != NULL))
+    {
+        s_cb->link(s_link.node_id, 0U, false, reason);
+    }
     bt_conn_unref(conn);   /* scanning restarts when it is recycled */
 }
 
@@ -796,10 +827,11 @@ BT_CONN_CB_DEFINE(s_conn_cb) = {
 
 /* ---- Public API -------------------------------------------------------- */
 
-int32_t central_init(void)
+int32_t central_init(const central_cb_t *cb)
 {
     int rc;
 
+    s_cb = cb;
     k_work_init(&s_scan_work, prv_scan_work);
     k_work_init_delayable(&s_ver_work, prv_ver_work);
 
@@ -817,6 +849,128 @@ int32_t central_init(void)
     }
     LOG_INF("scanning for SISMO nodes");
     return 0;
+}
+
+/* A reference to the connection if node_id is ready on it, else NULL. */
+static struct bt_conn *prv_ready_conn(uint8_t node_id)
+{
+    k_spinlock_key_t key  = k_spin_lock(&s_lock);
+    struct bt_conn  *conn = NULL;
+
+    if ((s_link.conn != NULL) && s_stats.ready && (node_id != 0U) &&
+        (s_stats.node_id == node_id))
+    {
+        conn = bt_conn_ref(s_link.conn);
+    }
+    k_spin_unlock(&s_lock, key);
+    return conn;
+}
+
+int32_t central_send(uint8_t node_id, const uint8_t *frame, uint16_t len)
+{
+    struct bt_conn  *conn;
+    k_spinlock_key_t key;
+    bool             clash;
+    int              rc;
+
+    if ((frame == NULL) || (len < PROTO_REQ_OVERHEAD) ||
+        (len > CENTRAL_REQ_MAX))
+    {
+        return -EINVAL;
+    }
+    conn = prv_ready_conn(node_id);
+    if (conn == NULL)
+    {
+        return -ENOENT;
+    }
+    key   = k_spin_lock(&s_lock);
+    clash = s_link.ver_pending &&
+            (frame[2] == (uint8_t)PROTO_CMD_GET_VERSION) &&
+            (frame[3] == s_link.ver_seq);
+    k_spin_unlock(&s_lock, key);
+    if (clash)
+    {
+        bt_conn_unref(conn);
+        return -EBUSY;
+    }
+    rc = bt_gatt_write_without_response(conn, s_link.cmd_handle, frame, len,
+                                        false);
+    bt_conn_unref(conn);
+    return (int32_t)rc;
+}
+
+bool central_is_ready(uint8_t node_id)
+{
+    struct bt_conn *conn = prv_ready_conn(node_id);
+
+    if (conn == NULL)
+    {
+        return false;
+    }
+    bt_conn_unref(conn);
+    return true;
+}
+
+size_t central_ready_nodes(uint8_t *ids, size_t cap)
+{
+    k_spinlock_key_t key;
+    size_t           n = 0U;
+
+    if ((ids == NULL) || (cap == 0U))
+    {
+        return 0U;
+    }
+    key = k_spin_lock(&s_lock);
+    if ((s_link.conn != NULL) && s_stats.ready)
+    {
+        ids[0] = s_stats.node_id;
+        n      = 1U;
+    }
+    k_spin_unlock(&s_lock, key);
+    return n;
+}
+
+size_t central_links(central_link_info_t *out, size_t cap)
+{
+    struct bt_conn     *conn = prv_conn_get();
+    struct bt_conn_info info;
+    link_state_t        st   = s_link.state;
+
+    if ((out == NULL) || (cap == 0U) || (conn == NULL))
+    {
+        if (conn != NULL)
+        {
+            bt_conn_unref(conn);
+        }
+        return 0U;
+    }
+    (void)memset(out, 0, sizeof(*out));
+    out->slot         = 0U;
+    out->node_id      = s_link.node_id;
+    out->rssi_dbm     = s_link.rssi;
+    (void)memcpy(out->bt_addr, s_link.addr.a.val, sizeof(out->bt_addr));
+    out->bt_addr_type = (s_link.addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U;
+    if (st == LINK_READY)
+    {
+        out->link_state = CENTRAL_LS_READY;
+    }
+    else if (st == LINK_SETUP)
+    {
+        out->link_state = CENTRAL_LS_SETUP;
+    }
+    else
+    {
+        out->link_state = CENTRAL_LS_CONNECTING;
+    }
+    if ((st != LINK_CONNECTING) && (bt_conn_get_info(conn, &info) == 0))
+    {
+        out->interval_1250us = (uint16_t)(info.le.interval_us / 1250U);
+        out->phy = (uint8_t)((info.le.phy->tx_phy & 0x0FU) |
+                             ((info.le.phy->rx_phy & 0x0FU) << 4));
+        out->att_mtu = bt_gatt_get_mtu(conn);
+    }
+    bt_conn_unref(conn);
+    return 1U;
 }
 
 void central_get_stats(central_stats_t *stats)
