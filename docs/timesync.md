@@ -1,0 +1,210 @@
+# Time sync — design proposal (R6, with node step 9)
+
+**Status: draft proposal for Denis (2026-12-24). Nothing here is decided yet.** The proposals are
+numbered TS-1 to TS-8 (section 9). The interface and the clock rules are already decided
+(`relay_protocol.md` section 7, RP-5 and RP-9 to RP-12) and are not reopened. This document
+proposes the method: how the nodes follow the receiver clock, and how the receiver clock follows GPS.
+
+References:
+- node `docs/protocol.md` 5.5 (`SYNC_BEACON`, `GET_TIME`);
+- node `docs/review_2026-12-20.md` RD-4 and its amendment;
+- node handoff §11 (acquire, lock, track: the starting values);
+- NCS sample `nrf/samples/bluetooth/conn_time_sync` (v3.4.3).
+
+## 1. The problem in one picture
+
+```
+receiver clock ──► beacon written ──► BLE host + controller queue ──► next connection event ──► air
+                                                                                                    │
+node clock ◄── node app reads it ◄── IPC net core → app core ◄── node controller ◄──────────────────┘
+```
+
+In the method RD-4 chose (option B), the receiver puts its time in the beacon when it queues it. The
+node reads that as the time "now". Everything between the two ends is delay, and the node cannot
+see it:
+
+- **Queue to air:** the beacon waits for the next connection event. That is 0 to 1 interval, so
+  **0–30 ms** on our links (15 ms during a download), plus a repeat after any lost packet.
+- **Radio to the node application:** the node controller, the IPC to the app core, and the GATT
+  write handler. Probably 0.1–1 ms; measured in R6.
+
+The constant part can be subtracted. The varying part (jitter) is what limits the sync. RD-4 assumed
+"about 1 ms after filtering": keep the least-delayed beacons over a window.
+
+A trap in B: with one beacon every 1.000 s and a 30 ms interval, the beacon lands in only 3
+different phases of the interval (1000 / 30 = 33.3), so "the least-delayed beacon" is not always
+near zero delay. B needs random timing (dither) on each beacon.
+
+## 2. Better option: stamp the connection event, not the queue (proposal TS-1)
+
+**Found while preparing R6:** both chips run Nordic's SoftDevice Controller. It can report, for every
+connection event, the **anchor point**: the start of the event, on the controller's own clock, in µs,
+with the **event counter**. Both ends of a link number the events the same way. Reports come every
+interval on the central, and for every event with a packet received on the peripheral. Both ends
+mark the same radio instant, so this is a common time reference over the air, with about 1 µs
+jitter.
+
+NCS ships a sample built on this: `conn_time_sync` (nRF52840 and nRF5340 app core, among others).
+It reaches a few µs between a central and its peripherals and toggles LEDs together.
+
+How SISMO would use it:
+
+1. The receiver gets the anchor report for event *N* of a node's link. It converts that anchor time to
+   its own UTC clock (section 4): `t_recv(N)`.
+2. It sends a `SYNC_BEACON` carrying `(N, t_recv(N))`. When the beacon leaves, and how long it takes,
+   **no longer matters**: it describes a moment in the past that both ends observed.
+3. The node looks up its own anchor time for event *N* (a short ring of recent reports) and gets the
+   pair `(t_node(N), t_recv(N))`, exact to a few µs.
+4. The node fits its offset and rate from those pairs (section 5).
+
+| | B: stamp at queue (RD-4) | **D: stamp the anchor (proposed)** |
+| --- | --- | --- |
+| Error per beacon | 0–30 ms (interval) + IPC | About 1–2 µs (anchor jitter, both ends) |
+| After filtering | About 1 ms (RD-4 estimate, not measured) | Well under 50 µs expected (to measure) |
+| Filter | Lower envelope over a long window, with dither | Plain fit; lock in seconds |
+| Phase between wheels | 1 ms = 5.4° at 15 Hz | 50 µs = 0.3°: phase usable if ever wanted |
+| Download or interval change | Changes the delay statistics | No effect (exact event counter) |
+| Receiver work | Small | Anchor reports (4 links × 33/s, small), convert to UTC |
+| Node work | Filter only | Net core: anchor reports on. App core: mirrored controller clock (as the sample does), and its tie to the block timer (section 5) |
+| Node protocol | `SYNC_BEACON` as now | `SYNC_BEACON` gets `event_counter` (and `epoch`, needed anyway) |
+
+D costs more on the node, but most of that code is in the Nordic sample. In return the sync is at
+least 20 times better, and the filter is simpler. RD-4 rejected option A (radio beacons) because it
+needed network-core firmware of our own. D does not: the stock `ipc_radio` image with two Kconfig
+options (`BT_CTLR_SDC_CONN_ANCHOR_POINT_REPORT`, `MPSL_TRIGGER_IPC_TASK_ON_RTC_START`) is enough.
+
+**Proposal TS-1:** use D. Keep B as the fallback if the spike (TS-8) shows a blocker on the node.
+D amends RD-4, so it is a node decision: proposed in SISMO_node first.
+
+## 3. Clocks on each side (facts, from the builds and the sample)
+
+| | Receiver (XIAO nRF52840) | Node (nRF5340) |
+| --- | --- | --- |
+| Controller clock | RTC0 (owned by MPSL) on the 32.768 kHz crystal (`K32SRC_XTAL`, set to 50 ppm), µs in the reports | Net core RTC0, the same kind |
+| App access to it | RTC1 (Zephyr system clock) counts the same crystal: a fixed offset to RTC0 (the sample measures it once) | App RTC0 started together with the net core's (IPC → DPPI, the sample's `controller_time_nrf53_app.c`) |
+| Sample timestamps | — | TIMER2 at 1 MHz on HFXO, captured on INT1 (`ts_capture.c`) |
+
+On the node, the anchor reports are on the LFXO clock and the block times on the HFXO TIMER2. These
+are two different crystals, so they must be tied together (section 5).
+
+## 4. Receiver clock (GPS loop) (proposal TS-2)
+
+**The model:** `utc(t) = u0 + (t − t0) × (1 + r)`, where `t` is the controller clock in µs. Changing
+the clock means changing `u0` (step) or `r` (rate). A slew is a temporary change of `r`, capped.
+Converting an anchor time is exact arithmetic, with nothing read "now".
+
+**GPS samples** (`R_SET_TIME` mode 1, one a second from the backend). The receiver stamps the
+arrival on the controller clock in the USB receive callback, not in the relay thread (up to 100 ms
+late). USB and host delays only add time, so the filter keeps the **lower envelope**: the smallest
+offset in each 5-sample group. That removes one-off late samples (RP-10 already asks for that).
+
+| Phase (`clock_state`) | Method | Leaves when | Starting values |
+| --- | --- | --- | --- |
+| Acquire (1, locking) | Line fit of the envelope points over a window | 20 s of samples | Step `u0`, set `r` at once (no beacons yet) |
+| Lock (1, locking) | PI loop on the envelope offset, slew only | \|offset\| < 200 µs for 10 envelope points and `r` moved < 1 ppm in 30 s | Time constant 30 s, slew ≤ 50 ppm |
+| Track (2, locked) | Same PI, slower | Holding or loss of lock (RP-10) | Time constant 120 s, slew ≤ 5 ppm |
+| Hold (3) | `r` frozen, samples only measured (RP-11) | No hold bit left | — |
+
+- Beacons start at the first lock (RP-5). After that the receiver clock never steps, except by
+  `R_SET_TIME` mode 0 or mode 2 while no node records (with an `epoch` change, section 6).
+- The track slew cap (5 ppm) keeps the clock the nodes follow smooth. Every node sees the same
+  rate change. With D each node follows it within µs, so it adds no error between nodes.
+- Host clock (mode 2, free-running): `u0` set once, `r` = 0, never corrected (RP-9).
+- `T_gps` = 5 s, `E_max` = 1 ms and `N` = 5 (RP-10) are kept as starting values.
+- Error between nodes does not depend on GPS at all: all nodes follow this one clock. GPS quality
+  only sets how close it is to true UTC: about the USB delay, about 1 ms (as RP-5 already says).
+- Host-tested on `native_sim` with simulated GPS samples (delay noise, crystal drift, gaps, a
+  jumped fix).
+
+## 5. Node clock (node step 9, proposal TS-3)
+
+For the node, to propose in SISMO_node. The beacon pairs are exact, so the node handoff §11
+proposal stays, with smaller numbers:
+
+- **Pairs:** `(t_node(N), t_recv(N))`, where `t_node` is the node's anchor converted to its TIMER2
+  time.
+- **Tie between LFXO and HFXO:** at each beacon the node captures TIMER2 on an app RTC0 compare
+  event (DPPI). That gives an exact (RTC, TIMER2) pair; a line fit over recent pairs converts
+  anchors to TIMER2 µs. The other way is to timestamp blocks on the RTC + TIMER pair, as the
+  sample does. The node chooses.
+- **Acquire:** after 3 beacons (3 s), fit offset and rate, then step. Allowed: the node is not
+  recording.
+- **Lock:** line fit over the last 16 pairs. Locked when the residuals stay under 20 µs RMS and the
+  rate moves under 0.5 ppm over 8 beacons.
+- **Track (and recording):** the same fit; corrections slewed only, capped at 20 ppm (handoff §11
+  unchanged; µs corrections need far less).
+- **Missed beacons:** holdover at the last rate. At 1 ppm of rate error, 60 s costs 60 µs. "Locked"
+  clears after 60 s without a beacon. `TIME_SYNCED` stays set in the blocks for up to 5 min of
+  holdover (under 1 ms at 3 ppm). Both are set after measuring the crystal drift.
+- `GET_TIME` `sync_state`: 0 none, 1 acquiring, 2 locked (handoff §11 already proposes this).
+
+## 6. Beacon (node protocol change, proposal TS-4)
+
+`SYNC_BEACON` (0x50), request, no response (P-6 unchanged):
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| i64 | `central_time_us` | **D:** receiver UTC at the anchor of event `event_counter`. **B:** at queuing |
+| u32 | `beacon_seq` | As now |
+| u16 | `event_counter` | **New.** The connection event of this link whose anchor `central_time_us` gives (D) |
+| u8 | `epoch` | **New** (the RP-5 proposal). Incremented at each step after beacons started; a new value means "drop your sync and acquire again" |
+| u8 | `flags` | **New.** Bit 0 `time_source` is GPS (else host clock); bit 1 receiver holding; bit 7 queue-time stamp (B, `event_counter` unused). Bits 0–1 for the node log only |
+
+- The 12-byte form of today becomes 16 bytes. A node that sees the 12-byte form ignores it. The
+  `protocol` version in `GET_VERSION` goes up, so the receiver knows which form to send.
+- With B, `event_counter` is unused (sent as 0, flags bit 7 set): one format serves both.
+- The 16-bit event counter wraps after 33 min at 30 ms. The node only matches it against its ring
+  of the last few seconds, so a wrap does not matter.
+
+## 7. Beacon schedule (proposal TS-5)
+
+- One beacon a second to each ready node, staggered by 250 ms between slots, so they never pile up.
+  Each uses the newest anchor of that link (at most one interval old).
+- Write without response on Command, like today. 16 bytes, so the airtime cost is negligible
+  (preview: 1.4 kB/s).
+- During a download it goes on as usual. With D the interval change does not matter.
+- The host may not send `SYNC_BEACON` (RP-5, `RELAY_REFUSED`), as already built.
+
+## 8. Measuring it (proposal TS-6, TS-7)
+
+**The wire** (handoff R6), now used to measure the **end result**, not only the delay:
+
+- **Sync error:** the XIAO and the DK each toggle a pin when their synced clocks reach each whole
+  second. The DK captures the XIAO's edge with TIMER2 (GPIOTE → DPPI, as INT1) and logs the
+  difference against its own toggle. That is the real error, everything included. Numbers: mean,
+  RMS, worst case over 30 min, during a download, and in holdover with beacons stopped.
+- **Delay, for comparison with B:** the XIAO toggles the pin when it queues a beacon; the DK
+  captures it and logs it against the beacon's arrival.
+- **Crystal drift** (receiver against node, and receiver against GPS): logged from the fits, over a
+  drive or a few hours on the bench, to set the holdover limits.
+- **On a scope**, as the Nordic sample: two pins (one per board) on two channels.
+
+**GPS without a ZUBoard on the bench** (TS-7): the backend is not ready. To test the GPS loop on the
+bench, a test option in the PC tool could send the PC's clock as mode 1 samples, clearly named as a
+test (for example `--fake-gps`). That bends the rule "the host never sends its own clock as GPS"
+(section 7), so it needs Denis's OK. Without it, the loop is tested on `native_sim` only, and with
+host-clock mode (2) on the bench.
+
+## 9. Proposals to decide
+
+| # | Proposal | Where |
+| --- | --- | --- |
+| TS-1 | Sync method D (anchor points), B as fallback. Amends RD-4 | Node first (SISMO_node), then here |
+| TS-2 | Receiver GPS loop: model, lower envelope of 5, acquire 20 s, lock and track PI, slew 50 / 5 ppm | Here |
+| TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min | Node |
+| TS-4 | `SYNC_BEACON` 16 bytes: `event_counter`, `epoch`, `flags`; protocol version up | Node first |
+| TS-5 | One beacon a second per node, staggered by 250 ms | Here |
+| TS-6 | Measure the end result with the wire (whole-second toggles), plus the delay for B | Both |
+| TS-7 | `--fake-gps` test option in the PC tool, or not | Denis |
+| TS-8 | Spike first, before building R6 | Both, see below |
+
+**TS-8, spike before building:** about a day.
+- **Receiver:** enable the anchor reports and log `(counter, anchor_us)` of the DK's link once a
+  second, with no beacons yet.
+- **Node** (SISMO_node, after its approval): enable the anchor reports on the net core, mirror the
+  RTC, and log the same.
+- **Check:** match the counters offline. The offset should be a straight line (the crystal
+  difference) with µs scatter. If so, build D. If not (for example the anchor event does not cross
+  the node's IPC), go back to B, designed in sections 1, 6 and 7.
+
+Every number above is a starting value, measured in R6 before it is fixed.
