@@ -5,6 +5,9 @@ numbered TS-1 to TS-8 (section 9). The interface and the clock rules are already
 (`relay_protocol.md` section 7, RP-5 and RP-9 to RP-12) and are not reopened. This document
 proposes the method: how the nodes follow the receiver clock, and how the receiver clock follows GPS.
 
+The whole clock chain, with pictures (ADXL313 and INT1, GPS, BLE stamps, preview against raw,
+backend correction): [clocks.md](clocks.md).
+
 References:
 - node `docs/protocol.md` 5.5 (`SYNC_BEACON`, `GET_TIME`);
 - node `docs/review_2026-12-20.md` RD-4 and its amendment;
