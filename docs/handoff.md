@@ -132,9 +132,10 @@ Steps are numbered R1… so they are not confused with the node's steps.
    `R_GET_STATUS` gives the advertising RSSI and wheel 0 until R5. One
    difference from section 4.1: a host request with the same `(id, seq)`
    as the receiver's own `GET_VERSION` gets `RELAY_FULL` instead of being
-   held (only possible right after connecting). The receiver's copy of
-   `sismo_cdc_acm.c` renames its two ring buffers, which clashed with
-   Zephyr's class (log port); proposed to SISMO_node (its handoff §11).
+   held (only possible right after connecting). The class copy's two ring
+   buffers clashed with Zephyr's class (log port) at link time; renamed in
+   SISMO_node (`995a658`, approved), and the receiver's copy is again
+   unchanged from it.
 5. **R5 — Several nodes.** Up to 4 connections, a node table (slot, node ID,
    wheel, link state), connection intervals chosen so 4 previews and one
    download fit. With one DK, test reconnects and the table; test 4 nodes

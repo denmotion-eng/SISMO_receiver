@@ -1,10 +1,6 @@
 /*
- * SISMO receiver: copied from SISMO_node src/transport/usb/sismo_cdc_acm.c
- * (commit 80ccfcf) with one change, marked "SISMO receiver:" below: the
- * ring buffers are named sismo_cdc_rb_* instead of cdc_acm_rb_*, because
- * the receiver also links Zephyr's own class (log port), which declares
- * cdc_acm_rb_rx_0 / _tx_0 too. Proposed to SISMO_node so both copies match;
- * any other change goes there first.
+ * SISMO receiver: copied unchanged from SISMO_node
+ * src/transport/usb/sismo_cdc_acm.c (commit 995a658). Change it there first.
  */
 
 /*
@@ -29,6 +25,8 @@
  *   PRE_KERNEL_1 for a console and is exempted from the init-order check).
  * - Own devicetree compatible "sismo,cdc-acm-uart", log module and class
  *   name; the dedicated-workqueue option is dropped (system work queue).
+ * - Ring buffers named sismo_cdc_rb_*, so the copy also links next to
+ *   Zephyr's own class (the SISMO receiver uses both, step R4).
  */
 
 #define DT_DRV_COMPAT sismo_cdc_acm_uart
@@ -1339,7 +1337,7 @@ const static struct usb_desc_header *cdc_acm_hs_desc_##n[] = {			\
 				USBD_DUT_STRING_INTERFACE);			\
 	))									\
 										\
-	/* SISMO receiver: own names, Zephyr's class is linked too. */	\
+	/* SISMO: own names, no clash with Zephyr's class. */		\
 	RING_BUF_DECLARE(sismo_cdc_rb_rx_##n, DT_INST_PROP(n, rx_fifo_size));	\
 	RING_BUF_DECLARE(sismo_cdc_rb_tx_##n, DT_INST_PROP(n, tx_fifo_size));	\
 										\
