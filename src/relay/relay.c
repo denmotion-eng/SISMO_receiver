@@ -16,9 +16,13 @@
  * room (4.4), which holds Bluetooth reception, and are dropped only after
  * 1 s (responses) or 5 s (bulk, the node's stall time).
  *
- * Step R4 implements R_GET_VERSION, R_GET_STATUS, R_REBOOT and
- * R_ENTER_UF2; the other receiver commands answer UNSUPPORTED until their
- * step (R_SCAN and the node list in R5, the clock in R6).
+ * Receiver commands: R_GET_VERSION, R_GET_STATUS, R_REBOOT, R_ENTER_UF2
+ * (R4); R_SCAN, R_GET_NODES, R_SET_NODES (R5). R_SET_TIME and R_GET_TIME
+ * answer UNSUPPORTED until R6. A repeated (id, seq) of a state-changing
+ * command within 5 s is answered again without running it (section 5).
+ *
+ * Downloads: the relay tells the central which node downloads (section
+ * 4.4), so the other links get a longer interval and scanning pauses.
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -87,7 +91,13 @@ static relay_track_t    s_track;
 static relay_dl_t       s_dl;
 static relay_stats_t    s_stats;
 static relay_node_ctr_t s_ctr[RELAY_MAX_NODES];
-static uint8_t          s_evt_seq;    /* R_NODE_STATE stream, under s_mtx */
+/* Event streams, each seq from 0 at boot (section 5.1), under s_mtx. */
+static uint8_t          s_seq_node_state;
+static uint8_t          s_seq_scan_result;
+static uint8_t          s_dl_told;    /* download node the central knows */
+
+/* Relay thread only: retry rule for state-changing receiver commands. */
+static relay_dedup_t    s_dedup;
 
 /* Relay thread only. */
 static proto_cobs_rx_t  s_rx;
@@ -173,19 +183,38 @@ static void prv_answer(relay_out_t *out, uint8_t addr, uint8_t id,
     }
 }
 
+/* Tell the central when the downloading node changes (section 4.4). */
+static void prv_dl_sync(void)
+{
+    uint8_t now_node;
+    bool    changed;
+
+    (void)k_mutex_lock(&s_mtx, K_FOREVER);
+    now_node  = s_dl.node_id;
+    changed   = (now_node != s_dl_told);
+    s_dl_told = now_node;
+    (void)k_mutex_unlock(&s_mtx);
+    if (changed)
+    {
+        central_set_download(now_node);
+    }
+}
+
 /* ---- Receiver commands (addr 0x00, section 5) -------------------------- */
 
 static uint16_t prv_build_status(uint8_t *out, size_t cap)
 {
     central_link_info_t li[RELAY_MAX_NODES];
+    nt_dup_t            dups[RELAY_MAX_DUPS];
     relay_node_entry_t *n;
     relay_node_ctr_t   *c;
     size_t              count = central_links(li, RELAY_MAX_NODES);
+    size_t              ndup  = central_dups(dups, RELAY_MAX_DUPS);
     size_t              i;
 
     (void)memset(&s_status, 0, sizeof(s_status));
     s_status.clock_state = 0U;   /* not set: the clock comes in R6 */
-    s_status.scanning    = 0U;   /* R_SCAN comes in R5             */
+    s_status.scanning    = central_scanning() ? 1U : 0U;
     s_status.count       = (uint8_t)count;
     (void)k_mutex_lock(&s_mtx, K_FOREVER);
     for (i = 0U; i < count; i++)
@@ -193,7 +222,7 @@ static uint16_t prv_build_status(uint8_t *out, size_t cap)
         n = &s_status.node[i];
         n->slot            = li[i].slot;
         n->node_id         = li[i].node_id;
-        n->wheel           = 0U;  /* GET_IDENTITY after connect: R5 */
+        n->wheel           = li[i].wheel;
         n->link_state      = li[i].link_state;
         (void)memcpy(n->bt_addr, li[i].bt_addr, sizeof(n->bt_addr));
         n->bt_addr_type    = li[i].bt_addr_type;
@@ -209,14 +238,69 @@ static uint16_t prv_build_status(uint8_t *out, size_t cap)
         }
     }
     (void)k_mutex_unlock(&s_mtx);
-    s_status.dup_count = 0U;     /* duplicates are seen from R5 */
+    s_status.dup_count = (uint8_t)ndup;
+    for (i = 0U; i < ndup; i++)
+    {
+        s_status.dup[i].node_id      = dups[i].node_id;
+        (void)memcpy(s_status.dup[i].bt_addr, dups[i].addr, 6U);
+        s_status.dup[i].bt_addr_type = dups[i].addr_type;
+    }
     return relay_pack_status(&s_status, out, cap);
+}
+
+/* R_GET_NODES payload: u8 count, then the IDs. */
+static uint16_t prv_build_nodes(uint8_t *out, size_t cap)
+{
+    nt_list_t l;
+
+    central_get_nodes(&l);
+    return (uint16_t)nt_list_store(&l, out, cap);
+}
+
+/* R_SCAN and R_SET_NODES: run, and return the status to answer. */
+static uint8_t prv_state_cmd(const relay_env_t *e)
+{
+    const uint8_t *ids   = NULL;
+    uint8_t        count = 0U;
+    uint16_t       secs  = 0U;
+    uint8_t        st;
+    int32_t        rc;
+
+    if (e->id == RELAY_CMD_R_SCAN)
+    {
+        st = relay_parse_scan(e->payload, e->payload_len, &secs);
+        if (st == 0U)
+        {
+            central_scan(secs);
+        }
+        return st;
+    }
+    st = relay_parse_set_nodes(e->payload, e->payload_len, &ids, &count);
+    if (st != 0U)
+    {
+        return st;
+    }
+    rc = central_set_nodes(ids, count);
+    if (rc == -EINVAL)
+    {
+        st = (uint8_t)PROTO_ST_BAD_PARAM;     /* ID 0 or 255, or twice */
+    }
+    else if (rc != 0)
+    {
+        st = (uint8_t)PROTO_ST_FLASH_ERROR;   /* settings not saved */
+    }
+    else
+    {
+        st = (uint8_t)PROTO_ST_OK;
+    }
+    return st;
 }
 
 static void prv_reboot(bool uf2)
 {
     /* Let the response leave before the USB device goes away. */
     k_msleep(RELAY_REBOOT_DELAY_MS);
+    central_stop();
     if (uf2)
     {
         nrf_power_gpregret_set(NRF_POWER, 0U, RELAY_GPREGRET_UF2);
@@ -234,11 +318,31 @@ static void prv_receiver_cmd(const relay_env_t *e)
     uint8_t  pl[160];
     uint16_t plen   = 0U;
     uint8_t  st     = (uint8_t)PROTO_ST_OK;
+    uint32_t now    = k_uptime_get_32();
     bool     reboot = false;
     bool     uf2    = false;
 
     switch (e->id)
     {
+        case RELAY_CMD_R_SCAN:
+        case RELAY_CMD_R_SET_NODES:
+            /* State-changing: a retry is answered, not run again. */
+            if (!relay_dedup_check(&s_dedup, e->id, e->seq, now, &st))
+            {
+                st = prv_state_cmd(e);
+                relay_dedup_store(&s_dedup, e->id, e->seq, st, now);
+            }
+            break;
+        case RELAY_CMD_R_GET_NODES:
+            if (e->payload_len != 0U)
+            {
+                st = (uint8_t)PROTO_ST_BAD_LENGTH;
+            }
+            else
+            {
+                plen = prv_build_nodes(pl, sizeof(pl));
+            }
+            break;
         case RELAY_CMD_R_GET_VERSION:
         case RELAY_CMD_R_GET_STATUS:
         case RELAY_CMD_R_REBOOT:
@@ -265,12 +369,9 @@ static void prv_receiver_cmd(const relay_env_t *e)
                 uf2    = (e->id == RELAY_CMD_R_ENTER_UF2);
             }
             break;
-        case RELAY_CMD_R_SCAN:
-        case RELAY_CMD_R_GET_NODES:
-        case RELAY_CMD_R_SET_NODES:
         case RELAY_CMD_R_SET_TIME:
         case RELAY_CMD_R_GET_TIME:
-            st = (uint8_t)PROTO_ST_UNSUPPORTED;   /* steps R5 and R6 */
+            st = (uint8_t)PROTO_ST_UNSUPPORTED;   /* step R6 */
             break;
         default:
             st = (uint8_t)PROTO_ST_UNKNOWN_CMD;
@@ -349,6 +450,10 @@ static uint8_t prv_forward(uint8_t node_id, const relay_env_t *e)
         LOG_WRN("node %u: request id 0x%02x not sent (%d)",
                 (unsigned int)node_id, (unsigned int)e->id, (int)rc);
         st = RELAY_ST_RELAY_FULL;
+    }
+    if (is_read)
+    {
+        prv_dl_sync();
     }
     return st;
 }
@@ -460,6 +565,7 @@ static void prv_thread(void *p1, void *p2, void *p3)
                     (unsigned int)RELAY_INFLIGHT_MS);
         }
         (void)k_mutex_unlock(&s_mtx);
+        prv_dl_sync();
     }
 }
 
@@ -506,6 +612,10 @@ static void prv_node_frame(uint8_t node_id, central_ch_t ch,
         /* preview: nothing to track */
     }
     (void)k_mutex_unlock(&s_mtx);
+    if (ch != CENTRAL_CH_PREVIEW)
+    {
+        prv_dl_sync();
+    }
 
     if (ch == CENTRAL_CH_PREVIEW)
     {
@@ -562,7 +672,7 @@ static void prv_node_frame(uint8_t node_id, central_ch_t ch,
 }
 
 static void prv_node_link(uint8_t node_id, uint8_t slot, bool ready,
-                          uint8_t reason)
+                          uint8_t reason, uint8_t wheel)
 {
     relay_track_entry_t lost;
     uint8_t             pl[RELAY_NODE_STATE_LEN];
@@ -571,18 +681,19 @@ static void prv_node_link(uint8_t node_id, uint8_t slot, bool ready,
     bool                more = true;
 
     (void)k_mutex_lock(&s_mtx, K_FOREVER);
-    seq = s_evt_seq;
-    s_evt_seq++;
+    seq = s_seq_node_state;
+    s_seq_node_state++;
     if (!ready)
     {
         relay_dl_end(&s_dl, node_id);
     }
     (void)k_mutex_unlock(&s_mtx);
+    prv_dl_sync();
 
     (void)k_mutex_lock(&s_bt_out_mtx, K_FOREVER);
     plen = relay_pack_node_state(node_id, slot,
                                  ready ? CENTRAL_LS_READY : 0U,
-                                 ready ? 0U : reason, 0U, pl);
+                                 ready ? 0U : reason, wheel, pl);
     prv_answer(&s_bt_out, RELAY_ADDR_RECEIVER, RELAY_EVT_R_NODE_STATE, seq,
                (uint8_t)PROTO_ST_OK, pl, plen);
     /* Every host request still in flight to that node: NODE_LOST now,
@@ -601,6 +712,26 @@ static void prv_node_link(uint8_t node_id, uint8_t slot, bool ready,
     (void)k_mutex_unlock(&s_bt_out_mtx);
 }
 
+static void prv_scan_result(const central_scan_result_t *r)
+{
+    uint8_t  pl[RELAY_SCAN_RESULT_LEN];
+    uint16_t plen;
+    uint8_t  seq;
+
+    (void)k_mutex_lock(&s_mtx, K_FOREVER);
+    seq = s_seq_scan_result;
+    s_seq_scan_result++;
+    (void)k_mutex_unlock(&s_mtx);
+
+    plen = relay_pack_scan_result(r->bt_addr, r->bt_addr_type, r->rssi_dbm,
+                                  r->node_id, r->flags, r->name,
+                                  r->name_len, pl);
+    (void)k_mutex_lock(&s_bt_out_mtx, K_FOREVER);
+    prv_answer(&s_bt_out, RELAY_ADDR_RECEIVER, RELAY_EVT_R_SCAN_RESULT, seq,
+               (uint8_t)PROTO_ST_OK, pl, plen);
+    (void)k_mutex_unlock(&s_bt_out_mtx);
+}
+
 static bool prv_seq_busy(uint8_t node_id, uint8_t id, uint8_t seq)
 {
     bool busy;
@@ -612,9 +743,10 @@ static bool prv_seq_busy(uint8_t node_id, uint8_t id, uint8_t seq)
 }
 
 static const central_cb_t s_central_cb = {
-    .frame    = prv_node_frame,
-    .link     = prv_node_link,
-    .seq_busy = prv_seq_busy,
+    .frame       = prv_node_frame,
+    .link        = prv_node_link,
+    .seq_busy    = prv_seq_busy,
+    .scan_result = prv_scan_result,
 };
 
 /* ---- Public API -------------------------------------------------------- */

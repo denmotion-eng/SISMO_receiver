@@ -4,8 +4,8 @@ Firmware for the SISMO receiver: a Seeed XIAO nRF52840 plugged into the ZUBoard 
 the Bluetooth LE central of the 4 SISMO sensor nodes and relays their commands, live preview and
 downloads to the ZUBoard or a PC.
 
-Status: step R4 (USB relay: commands, live preview and downloads of one node through the
-receiver; log on a second USB port). Relay protocol approved:
+Status: step R5 (up to 4 nodes: node table with wheels, node list in settings, scanning and
+reconnects, connection intervals for downloads; tested with one node so far). Relay protocol approved:
 [docs/relay_protocol.md](docs/relay_protocol.md). Plan in [docs/handoff.md](docs/handoff.md).
 
 - Node firmware and protocol: [SISMO_node](https://github.com/denmotion-eng/SISMO_node).
@@ -40,7 +40,8 @@ area kept by the Seeed UF2 bootloader).
    and the drive disappears.
 
 Once the firmware runs, the host can open the drive without touching the board:
-`uv run tools/sismo_dl.py receiver --uf2` in SISMO_node (`R_ENTER_UF2`).
+`uv run tools/sismo_dl.py receiver --uf2` in SISMO_node (`R_ENTER_UF2`). Check that the copy
+finishes without an error: an unfinished copy leaves the board hung until a double-tap.
 
 Bootloader on our board (`INFO_UF2.TXT`): UF2 Bootloader 0.6.1, SoftDevice S140 7.3.0, which
 matches the board's flash layout (application at 0x27000).
@@ -70,6 +71,9 @@ uv run tools/sismo_dl.py receiver                    # receiver version, status,
 uv run tools/sismo_dl.py --receiver info             # any node command through it
 uv run tools/sismo_dl.py --receiver --node 1 preview --seconds 60
 uv run tools/sismo_dl.py --receiver download 6
+uv run tools/sismo_dl.py receiver --scan 5          # SISMO nodes in range (not connected ones)
+uv run tools/sismo_dl.py receiver --set-nodes "1,2,3,4"   # nodes it connects to ("" = any)
+uv run tools/sismo_dl.py receiver --nodes
 uv run tools/sismo_dl.py receiver --reboot | --uf2
 ```
 

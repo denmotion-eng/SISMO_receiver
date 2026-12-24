@@ -1,8 +1,9 @@
 /**
  * @file    central.h
  * @brief   BLE central of the SISMO nodes: scan, connect, set up the link,
- *          discover the SISMO service and subscribe (step R3: one node),
- *          and pass frames to and from the relay (step R4).
+ *          discover the SISMO service and subscribe (step R3), frames to
+ *          and from the relay (R4), up to 4 nodes, node list, R_SCAN and
+ *          the interval policy (R5).
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -13,6 +14,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "node_table.h"
 
 /** Notification channels of the SISMO service. */
 typedef enum
@@ -28,27 +31,42 @@ typedef enum
 #define CENTRAL_LS_SETUP        (1U)
 #define CENTRAL_LS_READY        (2U)
 
+/** A SISMO advertiser seen during R_SCAN (R_SCAN_RESULT). */
+typedef struct
+{
+    uint8_t        bt_addr[6];
+    uint8_t        bt_addr_type;   /**< 0 public, 1 random */
+    int8_t         rssi_dbm;
+    uint8_t        node_id;        /**< 0 if the name is "SISMO" */
+    uint8_t        flags;          /**< RELAY_SCAN_F_* bits */
+    const uint8_t *name;
+    size_t         name_len;
+} central_scan_result_t;
+
 /**
- * Hooks into the relay. All run in the Bluetooth host threads except
- * seq_busy, which runs on the system workqueue. Any may be NULL.
+ * Hooks into the relay. frame, link and scan_result run in the Bluetooth
+ * host threads; seq_busy on the system workqueue. Any may be NULL.
  */
 typedef struct
 {
     /** A node frame (not one of the receiver's own responses). */
     void (*frame)(uint8_t node_id, central_ch_t ch, const uint8_t *data,
                   uint16_t len);
-    /** A link became ready (ready true) or a ready link ended. */
-    void (*link)(uint8_t node_id, uint8_t slot, bool ready, uint8_t reason);
+    /** A link finished setting up (ready true; wheel from GET_IDENTITY),
+     *  or a ready link ended (HCI reason). */
+    void (*link)(uint8_t node_id, uint8_t slot, bool ready, uint8_t reason,
+                 uint8_t wheel);
     /** True if the host has (id, seq) in flight to that node. */
     bool (*seq_busy)(uint8_t node_id, uint8_t id, uint8_t seq);
+    /** R_SCAN: a SISMO advertiser, once per scan. */
+    void (*scan_result)(const central_scan_result_t *r);
 } central_cb_t;
 
-/** Counters for the status line, since boot. */
+/** Counters of one link, since it connected. */
 typedef struct
 {
-    bool     ready;            /**< Link set up and subscribed           */
-    uint8_t  node_id;          /**< Node on the link, 0 if none          */
-    uint32_t connects;         /**< Links that reached "connected"       */
+    bool     ready;            /**< Set up and subscribed                */
+    uint8_t  node_id;
     uint32_t responses;        /**< Frames on Response                   */
     uint32_t preview_events;   /**< Frames on Preview                    */
     uint32_t preview_bytes;
@@ -63,21 +81,23 @@ typedef struct
 {
     uint8_t  slot;
     uint8_t  node_id;
+    uint8_t  wheel;            /**< From GET_IDENTITY, 0 until known     */
     uint8_t  link_state;       /**< CENTRAL_LS_*                         */
     uint8_t  bt_addr[6];       /**< Little-endian                        */
     uint8_t  bt_addr_type;     /**< 0 public, 1 random                   */
-    int8_t   rssi_dbm;         /**< From the advertisement it was found by */
+    int8_t   rssi_dbm;         /**< Read from the link (ready), else from
+                                    the advertisement it was found by    */
     uint16_t interval_1250us;
     uint8_t  phy;              /**< TX low nibble, RX high nibble        */
     uint16_t att_mtu;
 } central_link_info_t;
 
 /**
- * @brief  Enable Bluetooth and start scanning for SISMO nodes.
+ * @brief  Load the node list from settings, enable Bluetooth and start
+ *         scanning for SISMO nodes.
  *
  * @param cb  Relay hooks, kept by pointer; NULL for none.
- * @return 0 on success, or the negative error code of bt_enable() or of
- *         the first scan start.
+ * @return 0, or the negative error code of bt_enable().
  */
 int32_t central_init(const central_cb_t *cb);
 
@@ -94,25 +114,52 @@ int32_t central_send(uint8_t node_id, const uint8_t *frame, uint16_t len);
 /** True if a node with this ID is ready. */
 bool central_is_ready(uint8_t node_id);
 
-/**
- * @brief  IDs of the ready nodes.
- *
- * @return how many were written to ids (at most cap).
- */
+/** IDs of the ready nodes. @return how many (at most cap). */
 size_t central_ready_nodes(uint8_t *ids, size_t cap);
 
-/**
- * @brief  The links that exist (connecting, setting up or ready).
- *
- * @return how many were written to out (at most cap).
- */
+/** The links that exist (connecting, setting up or ready), with a fresh
+ *  RSSI for ready links. Not from a Bluetooth callback. @return count. */
 size_t central_links(central_link_info_t *out, size_t cap);
 
+/** Copy one slot's counters. @return false if the slot is free. */
+bool central_get_stats(uint8_t slot, central_stats_t *stats);
+
+/** Links that reached "connected" since boot. */
+uint32_t central_connect_count(void);
+
+/** Node list (R_GET_NODES). */
+void central_get_nodes(nt_list_t *list);
+
 /**
- * @brief  Copy the counters.
+ * @brief  Set and save the node list (R_SET_NODES); connected nodes no
+ *         longer allowed are disconnected.
  *
- * @param[out] stats  Filled in; ignored if NULL.
+ * @return 0, -EINVAL for a bad list, or the settings error (list
+ *         unchanged).
  */
-void central_get_stats(central_stats_t *stats);
+int32_t central_set_nodes(const uint8_t *ids, size_t count);
+
+/** R_SCAN: scan for duration_s seconds (0 stops). */
+void central_scan(uint16_t duration_s);
+
+/** True while the receiver scans (R_SCAN or looking for a node). */
+bool central_scanning(void);
+
+/** Duplicate node IDs seen (section 6). @return how many (at most cap). */
+size_t central_dups(nt_dup_t *out, size_t cap);
+
+/**
+ * @brief  The node downloading now (0: none). The other nodes get a longer
+ *         interval while it runs, and scanning pauses.
+ */
+void central_set_download(uint8_t node_id);
+
+/**
+ * @brief  Before a reboot: stop scanning and connecting, close every link
+ *         (reason 0x15, so the nodes advertise again at once instead of after
+ *         their supervision timeout) and wait up to 500 ms for them to close.
+ *         Blocks; not from the BT RX thread.
+ */
+void central_stop(void);
 
 #endif /* CENTRAL_H */

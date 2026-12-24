@@ -458,3 +458,87 @@ uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
     out[4] = wheel;
     return (uint16_t)RELAY_NODE_STATE_LEN;
 }
+
+uint16_t relay_pack_scan_result(const uint8_t *bt_addr, uint8_t addr_type,
+                                int8_t rssi_dbm, uint8_t node_id,
+                                uint8_t flags, const uint8_t *name,
+                                size_t name_len, uint8_t *out)
+{
+    size_t n = (name_len < RELAY_SCAN_NAME_LEN) ? name_len :
+                                                  RELAY_SCAN_NAME_LEN;
+
+    if ((bt_addr == NULL) || (out == NULL) ||
+        ((name == NULL) && (name_len > 0U)))
+    {
+        return 0U;
+    }
+    (void)memcpy(out, bt_addr, 6U);
+    out[6] = addr_type;
+    out[7] = (uint8_t)rssi_dbm;
+    out[8] = node_id;
+    out[9] = flags;
+    (void)memset(&out[10], 0, RELAY_SCAN_NAME_LEN);
+    if (n > 0U)
+    {
+        (void)memcpy(&out[10], name, n);
+    }
+    return (uint16_t)RELAY_SCAN_RESULT_LEN;
+}
+
+uint8_t relay_parse_set_nodes(const uint8_t *payload, uint16_t len,
+                              const uint8_t **ids, uint8_t *count)
+{
+    if ((payload == NULL) || (ids == NULL) || (count == NULL) ||
+        (len < 1U) || (payload[0] > RELAY_NODES_MAX) ||
+        (len != (uint16_t)(1U + payload[0])))
+    {
+        return (uint8_t)PROTO_ST_BAD_LENGTH;
+    }
+    *count = payload[0];
+    *ids   = &payload[1];
+    return 0U;
+}
+
+uint8_t relay_parse_scan(const uint8_t *payload, uint16_t len,
+                         uint16_t *duration_s)
+{
+    if ((payload == NULL) || (duration_s == NULL) || (len != 2U))
+    {
+        return (uint8_t)PROTO_ST_BAD_LENGTH;
+    }
+    *duration_s = le_get_u16(payload);
+    return 0U;
+}
+
+/* ---- Retry rule -------------------------------------------------------- */
+
+bool relay_dedup_check(const relay_dedup_t *d, uint8_t id, uint8_t seq,
+                       uint32_t now_ms, uint8_t *status)
+{
+    bool repeat;
+
+    if ((d == NULL) || (status == NULL))
+    {
+        return false;
+    }
+    repeat = d->used && (d->id == id) && (d->seq == seq) &&
+             ((now_ms - d->t_ms) < RELAY_INFLIGHT_MS);
+    if (repeat)
+    {
+        *status = d->status;
+    }
+    return repeat;
+}
+
+void relay_dedup_store(relay_dedup_t *d, uint8_t id, uint8_t seq,
+                       uint8_t status, uint32_t now_ms)
+{
+    if (d != NULL)
+    {
+        d->used   = true;
+        d->id     = id;
+        d->seq    = seq;
+        d->status = status;
+        d->t_ms   = now_ms;
+    }
+}

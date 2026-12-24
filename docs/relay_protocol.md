@@ -229,7 +229,8 @@ missing (section 6). With all 4 slots ready and no `R_SCAN`, it does not scan an
 **`R_SCAN`**: scans for SISMO nodes (service UUID or name `SISMO*`) for `duration_s` seconds, while
 keeping its connections, and sends an `R_SCAN_RESULT` event for each node seen, once per scan.
 For the bench and for setting up the node list; the receiver does not need it to connect (section
-6).
+6). A connected node does not advertise (it takes one connection), so `R_SCAN` sees only nodes
+not connected.
 
 **`R_GET_NODES` / `R_SET_NODES`**: the list of `node_id`s the receiver connects to, kept in
 settings (section 6). An empty list means any SISMO node with a `node_id` from 1 to 254.

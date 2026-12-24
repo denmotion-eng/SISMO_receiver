@@ -263,6 +263,59 @@ uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
                                uint8_t link_state, uint8_t reason,
                                uint8_t wheel, uint8_t *out);
 
+/** R_SCAN_RESULT payload: addr 6, type, rssi, node_id, flags, name 16. */
+#define RELAY_SCAN_RESULT_LEN   (26U)
+#define RELAY_SCAN_NAME_LEN     (16U)
+#define RELAY_SCAN_F_CONNECTED  (0x01U)
+#define RELAY_SCAN_F_LISTED     (0x02U)
+#define RELAY_SCAN_F_DUPLICATE  (0x04U)
+
+/** R_SCAN_RESULT payload; the name is cut to 16 bytes, zero-padded. */
+uint16_t relay_pack_scan_result(const uint8_t *bt_addr, uint8_t addr_type,
+                                int8_t rssi_dbm, uint8_t node_id,
+                                uint8_t flags, const uint8_t *name,
+                                size_t name_len, uint8_t *out);
+
+/** Largest node list (R_SET_NODES, section 5). */
+#define RELAY_NODES_MAX         (8U)
+
+/**
+ * Check an R_SET_NODES payload: u8 count (0-8), then count IDs.
+ * @return 0 (ids and *count set), or PROTO_ST_BAD_LENGTH.
+ */
+uint8_t relay_parse_set_nodes(const uint8_t *payload, uint16_t len,
+                              const uint8_t **ids, uint8_t *count);
+
+/**
+ * Check an R_SCAN payload: u16 duration_s.
+ * @return 0 (*duration_s set), or PROTO_ST_BAD_LENGTH.
+ */
+uint8_t relay_parse_scan(const uint8_t *payload, uint16_t len,
+                         uint16_t *duration_s);
+
+/* ---- Retry rule for state-changing receiver commands (section 5) ------- */
+
+/** The last state-changing receiver command and its status. */
+typedef struct
+{
+    bool     used;
+    uint8_t  id;
+    uint8_t  seq;
+    uint8_t  status;
+    uint32_t t_ms;
+} relay_dedup_t;
+
+/**
+ * True if (id, seq) repeats the last command within RELAY_INFLIGHT_MS:
+ * answer *status again and do not run it.
+ */
+bool relay_dedup_check(const relay_dedup_t *d, uint8_t id, uint8_t seq,
+                       uint32_t now_ms, uint8_t *status);
+
+/** Remember a command that was run, with the status it was answered. */
+void relay_dedup_store(relay_dedup_t *d, uint8_t id, uint8_t seq,
+                       uint8_t status, uint32_t now_ms);
+
 #ifdef __cplusplus
 }
 #endif

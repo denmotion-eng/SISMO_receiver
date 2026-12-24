@@ -18,6 +18,7 @@ target_sources(app PRIVATE
     src/protocol/proto_frame.c
     src/protocol/node_version.c
     src/central/node_name.c
+    src/central/node_table.c
     src/central/central.c
     src/relay/relay_core.c
     src/relay/relay.c

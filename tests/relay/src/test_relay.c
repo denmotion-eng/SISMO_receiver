@@ -442,3 +442,75 @@ ZTEST(payloads, test_node_state)
     zassert_equal(out[3], 0x08U, "reason");
     zassert_equal(out[4], 2U, "wheel");
 }
+
+/* ---- R5 additions ------------------------------------------------------ */
+
+ZTEST_SUITE(receiver_cmds, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST(receiver_cmds, test_scan_result)
+{
+    static const uint8_t addr[6] = { 1, 2, 3, 4, 5, 6 };
+    static const char    name[]  = "SISMO-12345678901234";   /* 20 chars */
+    uint8_t out[RELAY_SCAN_RESULT_LEN];
+
+    zassert_equal(relay_pack_scan_result(addr, 1U, -50, 1U,
+                                         RELAY_SCAN_F_LISTED,
+                                         (const uint8_t *)name,
+                                         strlen(name), out), 26U, "len");
+    zassert_mem_equal(out, addr, 6U, "addr");
+    zassert_equal(out[6], 1U, "type");
+    zassert_equal((int8_t)out[7], -50, "rssi");
+    zassert_equal(out[8], 1U, "node");
+    zassert_equal(out[9], RELAY_SCAN_F_LISTED, "flags");
+    zassert_mem_equal(&out[10], name, 16U, "name cut to 16");
+    zassert_equal(relay_pack_scan_result(addr, 1U, -50, 0U, 0U,
+                                         (const uint8_t *)"SISMO", 5U, out),
+                  26U, "short name");
+    zassert_equal(out[15], 0U, "zero-padded");
+}
+
+ZTEST(receiver_cmds, test_parse_set_nodes)
+{
+    static const uint8_t ok[]    = { 2, 1, 3 };
+    static const uint8_t empty[] = { 0 };
+    static const uint8_t short_[] = { 2, 1 };
+    static const uint8_t nine[]  = { 9, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const uint8_t *ids = NULL;
+    uint8_t        n   = 0U;
+
+    zassert_equal(relay_parse_set_nodes(ok, 3U, &ids, &n), 0U, "ok");
+    zassert_equal(n, 2U, "count");
+    zassert_equal(ids[1], 3U, "ids");
+    zassert_equal(relay_parse_set_nodes(empty, 1U, &ids, &n), 0U, "empty");
+    zassert_equal(n, 0U, "none");
+    zassert_equal(relay_parse_set_nodes(short_, 2U, &ids, &n),
+                  PROTO_ST_BAD_LENGTH, "short");
+    zassert_equal(relay_parse_set_nodes(nine, 10U, &ids, &n),
+                  PROTO_ST_BAD_LENGTH, "9 > 8");
+    zassert_equal(relay_parse_set_nodes(empty, 0U, &ids, &n),
+                  PROTO_ST_BAD_LENGTH, "nothing");
+}
+
+ZTEST(receiver_cmds, test_parse_scan)
+{
+    static const uint8_t p[] = { 0x2C, 0x01 };
+    uint16_t s = 0U;
+
+    zassert_equal(relay_parse_scan(p, 2U, &s), 0U, "ok");
+    zassert_equal(s, 300U, "300 s");
+    zassert_equal(relay_parse_scan(p, 1U, &s), PROTO_ST_BAD_LENGTH, "1 B");
+}
+
+ZTEST(receiver_cmds, test_dedup)
+{
+    relay_dedup_t d  = { 0 };
+    uint8_t       st = 0xAAU;
+
+    zassert_false(relay_dedup_check(&d, 0x84U, 1U, 0U, &st), "empty");
+    relay_dedup_store(&d, 0x84U, 1U, 0x03U, 1000U);
+    zassert_true(relay_dedup_check(&d, 0x84U, 1U, 5999U, &st), "repeat");
+    zassert_equal(st, 0x03U, "stored status");
+    zassert_false(relay_dedup_check(&d, 0x84U, 1U, 6000U, &st), "5 s on");
+    zassert_false(relay_dedup_check(&d, 0x84U, 2U, 2000U, &st), "new seq");
+    zassert_false(relay_dedup_check(&d, 0x82U, 1U, 2000U, &st), "new id");
+}

@@ -2,7 +2,8 @@
 
 **Status: approved by Denis (2026-12-23). R1 done (`bbff55e`); R2 done, relay protocol
 approved v1 (`docs/relay_protocol.md`); R3 done (BLE central, one node); R4 done (USB
-relay, one node). Next: R5.**
+relay, one node); R5 done on one DK (several nodes; 4 at once still to test).
+Next: R6.**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
@@ -140,6 +141,34 @@ Steps are numbered R1… so they are not confused with the node's steps.
    wheel, link state), connection intervals chosen so 4 previews and one
    download fit. With one DK, test reconnects and the table; test 4 nodes
    when they exist (or with fake peripherals on spare boards).
+   **Done (2026-12-24, DK node 1):** up to 4 links (`BT_MAX_CONN` 4), set
+   up one at a time (the GATT Discovery Manager is single-instance). Node
+   table and policy in `src/central/node_table.c` (host-tested). After a
+   link is ready the receiver sends `GET_VERSION` then `GET_IDENTITY` (the
+   wheel), then announces it (`R_NODE_STATE`); a log warning if the wheel is
+   unset or another ready node has the same wheel. Node list in settings
+   (NVS, `sismo/nodes`); a node taken off the list is disconnected at once.
+   The receiver scans on its own while a slot is free and a listed node is
+   missing (fast with no link, else 30 ms every 320 ms), paused during a
+   download and during a link set-up. `R_SCAN` sees only nodes not
+   connected: the node takes one connection and stops advertising while
+   held. Intervals: 15–30 ms; during a download the other links go to
+   60 ms and only those are restored after it (restoring the download node
+   too collided with its own request, HCI 0x3A). Before `R_REBOOT` and
+   `R_ENTER_UF2` the receiver closes its links (reason 0x15), so the nodes
+   advertise again at once. Link RSSI read live (`BT_CTLR_CONN_RSSI`).
+   `sismo_dl.py receiver` gets `--scan`, `--nodes`, `--set-nodes` (SISMO_node
+   `4b7a5e8`).
+   **Measured:** list set to `[2]`: node 1 dropped and stayed out; list
+   emptied: node 1 ready 1.43 s later; list kept across `R_REBOOT`. After a
+   node reset: ready 1.47 s after the loss (seen at the 4 s supervision
+   timeout); after a receiver reboot: ready 1.44 s after boot (4.5 s before
+   closing the links first). Download of a 1.2 MB session: 132–135 kB/s
+   (3 runs, all blocks good); a test image with `BT_MAX_CONN` 1 gave
+   137 kB/s, so 4 links cost 2–4%; the rest of the gap to R4's 143 kB/s is
+   there with one link too (bench, not checked). Preview 60 s: 292 events,
+   0 lost, 1,411 B/s. Build: flash 244,640 B, RAM 94,004 B. Not tested:
+   4 nodes at once, duplicate node IDs, duplicate wheels (need more nodes).
 6. **R6 — Time sync, with node step 9.** Central clock set from GPS through
    the host and tuned like a PLL (acquire, lock, track; held while a node
    records; `docs/relay_protocol.md` section 7). Design the beacon period,

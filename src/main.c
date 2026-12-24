@@ -27,22 +27,28 @@ static void prv_status_log(void)
 {
     central_stats_t s;
     relay_stats_t   r;
+    uint32_t        ready = 0U;
+    uint8_t         slot;
 
-    central_get_stats(&s);
+    LOG_INF("alive, uptime %u s, %u connections so far",
+            (uint32_t)(k_uptime_get() / 1000), central_connect_count());
+    for (slot = 0U; slot < (uint8_t)NT_SLOTS; slot++)
+    {
+        if (central_get_stats(slot, &s) && s.ready)
+        {
+            ready++;
+            LOG_INF("slot %u node %u: %u responses, preview %u events %u B "
+                    "(%u lost), bulk %u events %u B, %u bad frames",
+                    (uint32_t)slot, (uint32_t)s.node_id, s.responses,
+                    s.preview_events, s.preview_bytes, s.preview_gaps,
+                    s.bulk_events, s.bulk_bytes, s.bad_frames);
+        }
+    }
+    if (ready == 0U)
+    {
+        LOG_INF("no node ready");
+    }
     relay_get_stats(&r);
-    if (!s.ready)
-    {
-        LOG_INF("alive, uptime %u s, no node ready (%u connections so far)",
-                (uint32_t)(k_uptime_get() / 1000), s.connects);
-    }
-    else
-    {
-        LOG_INF("alive, uptime %u s, node %u: %u responses, preview %u "
-                "events %u B (%u lost), bulk %u events %u B, %u bad frames",
-                (uint32_t)(k_uptime_get() / 1000), (uint32_t)s.node_id,
-                s.responses, s.preview_events, s.preview_bytes,
-                s.preview_gaps, s.bulk_events, s.bulk_bytes, s.bad_frames);
-    }
     LOG_INF("relay: host %u frames (%u bad), %u to nodes, %u answered here; "
             "%u events forwarded, dropped: preview %u, bulk %u, "
             "responses %u", r.host_frames, r.host_bad, r.to_node,
