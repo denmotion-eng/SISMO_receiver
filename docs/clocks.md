@@ -1,10 +1,19 @@
 # SISMO clocks — how every timestamp is made (current timing spec)
 
-**Status (2026-12-24):** explanation for Denis. It describes the whole chain from accelerometer
+**Status (2026-12-26):** explanation for Denis. It describes the whole chain from accelerometer
 sample to backend, with the sync method proposed in `timesync.md` (option D, stamp the connection
-event; proposal TS-1, not decided). Every part is marked **built** (it runs in the firmware today)
-or **proposed** (R6 and node step 9). The numbers come from bench measurements unless marked
-"expected".
+event; proposal TS-1, not decided). Every part is marked **built** (it runs in the firmware or
+SISMO_web today) or **proposed** (R6 and node step 9). The numbers come from bench measurements
+unless marked "expected".
+
+Changes since 2026-12-24 (all built, in SISMO_node and SISMO_web; nothing changed in the receiver):
+- One clock for every node time: `GET_TIME` and session start times now read the sample clock
+  (TIMER2), not the uptime clock (SISMO_node `abb8106`, §3).
+- Time-step check on each FIFO drain (SISMO_node `34b4a7d`, `81c4417`) and the stale INT1 edges
+  (log_format.md 3.3, `784a262`), §2.
+- SISMO_web talks to the nodes straight over the PC's Bluetooth (`--source ble`, no receiver),
+  puts live data on UTC from arrival times, and puts flash data on UTC from `GET_TIME` reads at
+  the start and stop of a recording (§8). That is the timing in use until R6.
 
 Contents:
 1. All the clocks at a glance
@@ -44,6 +53,9 @@ Eight oscillators take part. Each arrow is a place where one clock is measured a
  │               HFXO 32 MHz ────── TIMER2 at 1 MHz: "node local time" (µs since boot) │
  │ ADXL313:      its own internal oscillator, ≈3296 Hz at the 3200 Hz setting (+3 %)   │
  └─────────────────────────────────────────────────────────────────────────────────────┘
+
+ Bench path today (no receiver): PC Bluetooth ──BLE──► nodes; SISMO_web stamps arrivals on the
+ PC clock and reads GET_TIME at the start and stop of a recording (§8.3, §8.4).
 ```
 
 | Clock | Where | What it times | Accuracy |
@@ -51,8 +63,8 @@ Eight oscillators take part. Each arrow is a place where one clock is measured a
 | GPS (UTC) | Satellites, through the u-blox module | Absolute time | ns at the module; the path to the ZUBoard adds delay (§4) |
 | ZUBoard Linux clock | Backend | Arrival times of GPS messages | Not trusted for UTC (rule RP-5) |
 | Receiver LFXO | XIAO | BLE controller clock, the receiver's UTC model | ±50 ppm raw; corrected from GPS (§4) |
-| Node LFXO | Each node | Node BLE controller clock | ±20–50 ppm; follows the receiver (§6) |
-| Node HFXO | Each node | TIMER2: sample timestamps | Within 14 ppm of the node LFXO (measured on the DK) |
+| Node LFXO | Each node | Node BLE controller clock; Zephyr uptime (used only to extend TIMER2 past its wrap, §3) | ±20–50 ppm; follows the receiver (§6) |
+| Node HFXO | Each node | TIMER2: every node time the central sees (samples, preview, `GET_TIME`, session start) | Within 14 ppm of the node LFXO on the DK; 15 ppm on SISMO-1 (2.0 s after 38 h) |
 | ADXL313 oscillator | Each sensor | When samples are taken | +3.0 to +3.1 % fast, wanders 50–110 ppm in a session (measured) |
 
 The design idea in one line: **the ADXL313 decides when samples are taken, TIMER2 measures when
@@ -95,6 +107,34 @@ t_first  = t_edge − 15 × period      ← the FIFO holds 16 samples at the edg
 - **Missed edge:** a poll after 50 ms continues from the previous drain.
 - The first edge after start-up is discarded: the FIFO may already have been full.
 
+**Check of each drain (built, 2026-12-26).** The node also predicts the edge time by counting the
+samples read since the previous drain, and compares:
+
+```
+diff = t_edge(measured) − t_edge(predicted from the sample count)
+
+  diff > +1.5 periods (+0.5 after an overrun) ─► samples lost: counted, GAP, sample_index jumps
+  diff < −0.5 period, no overrun             ─► time step back: more samples counted than time
+                                                 allows (likely a bad FIFO read). Keep the edge
+                                                 time, close the block, next block GAP with no
+                                                 sample_index jump
+  otherwise                                  ─► normal
+```
+
+- The step check waits until the period is measured: with the nominal 312.5 µs the first drains
+  came within 2 µs of the threshold (the sensor runs 3 % fast).
+- Seen once: SISMO-1 session 14, block 7, about 8 periods (≈2.4 ms), next to the only corrupt
+  sample (257, 257, 257) in six sessions. Before the check it went unnoticed and threw off the
+  next loss count. That is the "2.4 ms off its `sample_index`" SISMO_web saw at block 8.
+- Readers need no change: they interpolate between block times, which spreads the error over the
+  short block that was closed; later blocks are timed right.
+- **Stale INT1 edges (measured, not a timing problem):** INT1 rises a second time in almost every
+  drain (the FIFO drops to 15 and the next sample brings it back to 16 before the second read).
+  An edge earlier than the end of the drain is ignored. The one risk is a real edge's interrupt
+  delayed by more than one period: the stale edge would overwrite the capture and that drain
+  would be one period late; the step check then closes the block. Not seen (largest edge minus
+  prediction +2 µs over 2.2 million samples).
+
 **What "node local time" is:** µs since boot, from TIMER2 (HFXO). The HFXO is kept on all the
 time; the HFINT fallback is far less accurate. Every node timestamp starts in this domain.
 
@@ -118,6 +158,12 @@ TIMER2 local µs ──► timebase_from_local() ──► t0_us of a block / t_
   block and preview times are on the **same** time base (§7).
 - `timebase_from_local()` is the single place where step 9 plugs in the sync. Its callers do not
   change.
+- **One clock for every node time (built, decided 2026-12-25).** `GET_TIME` (`now_us`) and a
+  session's `start_us` read the same TIMER2 base, through `sampling_local_us()`: the 32-bit timer
+  value, with the uptime clock used only to choose its 71.6 min wrap (`timebase_extend_us()`).
+  Before, `GET_TIME` read the uptime clock (LFXO), 2.0 s away from the sample times after 38 h on
+  SISMO-1. The step-9 sync code uses this base too; anchor times reach it through the LFXO↔HFXO
+  tie of §6 (a).
 
 ---
 
@@ -312,7 +358,7 @@ ADXL313 ─► FIFO ─► sampling thread ─► chunks {t_first_us, period, sa
    rate_hz nominal                rate_mhz measured (RD-5)        t_us = first output sample,
    → interpolate between blocks   bins at k × rate_mhz/1000/2048  filter delay (≈105 ms at
                                                                   200 Hz) already subtracted
-          │                              │ BLE notify, through the receiver, to the backend
+          │                              │ BLE notify, through the receiver or straight to the PC
           ▼                              ▼
    Download later (bulk)          Times unchanged by the relay: stamped at the source
 ```
@@ -324,10 +370,18 @@ ADXL313 ─► FIFO ─► sampling thread ─► chunks {t_first_us, period, sa
 | Rate given | Nominal `rate_hz`; real rate from consecutive `t0_us` | Measured `rate_mhz` in every frame | Measured `rate_mhz`; output rate = `raw_rate_hz` × `rate_mhz` / (1000 × `rate_hz`) |
 | Per-sample time | Interpolation between blocks | Not needed (a spectrum covers its window) | `t_us` + m / real output rate |
 | Filter delay | None | None (window time) | Subtracted on the node |
-| Transport delay | Irrelevant (download later) | Irrelevant to the time (stamped at the source); about 0.1–1 s late to the screen | Same |
-| Losses | None (flash) | Possible: the receiver drops preview if USB is full; `frame` counter shows gaps | Same |
+| Transport delay | Irrelevant (download later) | Irrelevant to the time once synced (stamped at the source); 21 ms median from the end of the window to the page (PC Bluetooth) | 20 ms median from node to page (PC Bluetooth) |
+| Losses | None (flash) | Possible: the receiver drops preview if USB is full; `frame` counter shows gaps | Same; 0 lost in 4,120 samples over 20 s (PC Bluetooth) |
 | During a download | Being read | Paused (P-4) | Paused |
-| Gets the offline UTC correction (§8) | Yes, PC tool | Only if the backend applies it; live display uses times as received | Same |
+| Gets the offline UTC correction (§8) | Yes: SISMO_web flash replay and export, PC tool | Only if the backend applies it; live display uses times as received | Same |
+
+**Measured gap between preview and flash (SISMO-1, 2026-12-25):** UTC from the preview's arrival
+times is 100–125 ms later than UTC from `GET_TIME`, and in replay the flash comes 100–114 ms
+before the recorded preview. That is the preview's own delay (filtering, batching, BLE). Likely
+most of it is the raw filter delay (≈105 ms at 200 Hz): `t_us` already has it subtracted, so the
+last sample of a frame is known only that long after it happened, and an arrival-time offset
+carries it (not measured separately). Once the nodes are synced this no longer matters: the
+times come from the node clock, not from arrival.
 
 **Do the preview and the recording line up?** Yes, to within the node's own timing (µs): same
 chunks, same `timebase_from_local()`. A preview frame from node 1 and one from node 3 with the same
@@ -337,7 +391,7 @@ chunks, same `timebase_from_local()`. A preview frame from node 1 and one from n
 
 ## 8. Correction and recovery in the backend and the PC tool
 
-### 8.1 Recorded sessions (PC tool `sismo_dl.py`, built for one node; multi-node with R6)
+### 8.1 Recorded sessions (PC tool `sismo_dl.py` and SISMO_web flash replay, built)
 
 ```
 download blocks ─► check CRC ─► per-sample time: interpolate t0_us(k) … t0_us(k+1)
@@ -350,6 +404,12 @@ download blocks ─► check CRC ─► per-sample time: interpolate t0_us(k) �
 - **Block time is the reference, never sample count.** A node 1 % fast has 38,400 more samples after
   20 min. It still lines up, because every block says when its first sample was.
 - **Gaps** (`GAP` flag, lost samples): the next block's `t0_us` restarts the timeline exactly.
+- **SISMO_web flash replay and export** (contract 1.13 to 2.3, built) do the same per-sample
+  interpolation. A block followed by a hole keeps the local rate of the blocks before it. They
+  put the node times on UTC (§8.4), then low-pass and resample in one step onto a 2000 Hz grid of
+  whole multiples of 1/2000 s (Kaiser kernel taken at each grid time from the samples' own
+  times), so every node has the same sample times. A hole is never bridged. The CSV export keeps
+  every sample at full rate with `t_node_s` and `t_utc_s`, without resampling.
 
 ### 8.2 Absolute UTC correction afterwards (RP-11)
 
@@ -373,11 +433,45 @@ offset (µs)
 
 ### 8.3 Live (backend, SISMO_web)
 
-- **Preview events** arrive tagged with their node (relay envelope). The backend maps node to wheel
-  (`R_GET_STATUS`) and uses each frame's `t_us` as `t` (`spectrum`) or `t0` (`accel`), converted to
-  seconds.
-- Before sync (or in grab mode), `t_us` is node boot time. The backend can stamp frames with its own
-  arrival time instead, labelled as such.
+**Today, PC Bluetooth without the receiver (`--source ble`, built).** Node times are µs since
+boot, so the backend maps them to UTC from the PC arrival times:
+
+```
+offset = min over events (arrival_PC − node time of the event's last sample)   ← least delayed
+t_utc  = node t_us / 1e6 + offset                                               (reset if node
+                                                                                 time goes back)
+```
+
+- `status.accel_time_synced` is false and the page shows "Accel time: PC clock". The wheel comes
+  from `GET_IDENTITY`; a node with no wheel, or a wheel already connected, is refused.
+- Between nodes this is a few ms off (SISMO_web contract; each node's least-delayed event is
+  different), and against UTC it is late by the preview's own delay (§7). Fine for each wheel's
+  spectrum, not for phase.
+
+**With the receiver (proposed, R6).** Preview events arrive tagged with their node (relay
+envelope); the backend maps node to wheel (`R_GET_STATUS`) and, once synced, uses each frame's
+`t_us` as `t` (`spectrum`) or `t0` (`accel`) directly. Before sync, or in grab mode, it falls back
+to arrival times as above, labelled as such.
+
+### 8.4 Flash data on UTC today: `GET_TIME` at start and stop (SISMO_web, built)
+
+Until the nodes are synced, a page recording with "Node flash" writes a `node_record` line per
+node when it starts and stops:
+
+```
+ PC time before ──► GET_TIME ──► node_time_us ──► PC time after        × 3 tries,
+                                                                        shortest round trip kept
+ node time ↔ UTC point = (node_time_us, middle of the two PC times)    ± half the round trip
+```
+
+- Round trip 31–60 ms measured, so each point is known to about ±15–30 ms.
+- Start and stop give two points: a straight line between them (it follows the node vs PC clock
+  drift) if the line's slope is within 100 ppm; otherwise the mean of the two offsets, with no
+  drift (on a short session the ± tens of ms tilt the line by thousands of ppm).
+- Sessions from node firmware before `abb8106` (`GET_TIME` on the uptime clock) use the preview
+  offset less 0.11 s instead, shown as "approximate time" (10–30 ms off).
+- This works because `GET_TIME` is on the sample clock (§3). Its limit is the BLE round trip: a
+  few tens of ms between nodes, against about 10–20 µs with R6 (§9).
 
 ---
 
@@ -398,12 +492,22 @@ offset (µs)
 At 15 Hz, 20 µs is 0.1° of phase: phase between wheels becomes usable if it is ever wanted (RD-4
 did not require it).
 
+**Today, before R6 (PC Bluetooth, built):**
+
+| Data | How it gets UTC | Error |
+| --- | --- | --- |
+| Live preview | Least-delayed arrival on the PC (§8.3) | A few ms between nodes; late by the preview's delay (100–125 ms) against UTC |
+| Flash, replay and export | `GET_TIME` at start and stop (§8.4) | ±15–30 ms per node, so up to a few tens of ms between nodes |
+| Flash, older firmware | Preview offset − 0.11 s | 10–30 ms, "approximate time" |
+| Within one node | Block times, interpolated | ≈ 15 µs (unchanged) |
+
 ---
 
 ## 10. Without a clock, and when things fail
 
 | Situation | What happens | Times in the data |
 | --- | --- | --- |
+| PC Bluetooth, no receiver (SISMO_web `--source ble`, built) | No beacons; the backend reads `GET_TIME` at the start and stop of a recording | Each node: µs since its boot, `TIME_SYNCED` clear; put on UTC by the backend (§8.3, §8.4), tens of ms between nodes |
 | Grab mode: no `R_SET_TIME` (RP-12) | No beacons. `REC_START` or `REC_START_ALL` with "start now" | Each node: µs since its boot, `TIME_SYNCED` clear; exact per node, not comparable between nodes |
 | No GPS: host clock (mode 2, RP-9) | Free-running, beacons sent | Nodes synced to each other as usual; UTC as good as the host clock, session labelled |
 | GPS lost during a drive | Receiver holds (bit 1), beacons go on | Nodes unaffected; UTC curve has a gap, interpolated (§8.2) |
