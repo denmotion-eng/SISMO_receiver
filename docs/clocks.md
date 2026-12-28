@@ -150,7 +150,7 @@ time; the HFINT fallback is far less accurate. Every node timestamp starts in th
 ## 3. From local time to block and preview times (node, built)
 
 ```
-TIMER2 local µs ──► timebase_from_local() ──► t0_us of a block / t_us of a preview frame
+TIMER2 local µs ──► timebase_from_local() ──► t0_us of a block, and t_us of a preview frame
                      today:  identity, TIME_SYNCED clear (µs since boot)
                      step 9: local → receiver UTC (§6), TIME_SYNCED set
 ```
@@ -185,9 +185,11 @@ TIMER2 local µs ──► timebase_from_local() ──► t0_us of a block / t_
 - **Preview frames** take their times from the same sample chunks (`t_first_us` of each chunk), so
   block and preview times are on the **same** time base (§7).
 - **`timebase_from_local()` is the single place where step 9 plugs in the sync**
-  (SISMO_node `src/timesync/timebase.h`). It takes local time (µs since boot, TIMER2) and returns
-  the time that leaves the node, plus a `synced` flag. Every node time goes through it, from two
-  callers only:
+  (SISMO_node `src/timesync/timebase.h`). It is a converter only: it takes a moment in local time (µs since
+  boot, TIMER2) and returns the **same moment** on the base the node reports, plus a `synced`
+  flag. It never reads a clock: for sample times the input comes from the INT1 edge (the formula
+  above), and when the block is written or the frame sent plays no part. Every node time goes
+  through it, from two callers only:
   - `prv_emit()` (`src/sampling/sampling.c`): `t_first_us` of each sample chunk, from which the
     block `t0_us` and the preview times come;
   - `prv_now_us()` (`src/protocol/proto_service.c`): `GET_TIME` `now_us` and a session's
@@ -385,7 +387,7 @@ Two crystals, so one more tie:
 Denis 2026-12-28; node changes, `timesync.md` sections 5 and 6):
 
 ```
- REC_START / REC_START_ALL
+ REC_START or REC_START_ALL
         │
    node locked? ── yes ──► start, every block TIME_SYNCED, tracked by slew
         │                         └─ > 5 min without beacons: later blocks also SYNC_DEGRADED, to the end
@@ -461,7 +463,7 @@ download blocks ─► check CRC ─► per-sample time: interpolate t0_us(k) �
                                        │
                                        ├─ rate fit per node (diagnostic: real Hz, drift)
                                        ├─ resample all nodes onto one common time grid
-                                       └─ export CSV / SISMO_web replay (t0 + measured fs_hz)
+                                       └─ export CSV, or SISMO_web replay (t0 + measured fs_hz)
 ```
 
 - **Block time is the reference, never sample count.** A node 1 % fast has 38,400 more samples after
