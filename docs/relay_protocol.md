@@ -1,7 +1,9 @@
 # Relay protocol (v1)
 
 Status: **approved v1** (step R2, decisions by Denis 2026-12-23; RP-3 and RP-5 with changes;
-RP-9 to RP-12 added the same day).
+RP-9 to RP-12 added the same day; RP-13, GPS quality in `R_SET_TIME`, added 2026-12-28 in R6.
+`R_SET_TIME` and `R_GET_TIME` answered `UNSUPPORTED` until then, so their new fields keep
+`relay_protocol_version` 1).
 Implementation starts in step R4. The decisions **RP-n** are listed in section 10. The clock
 details (section 7) are designed in R6 with node step 9.
 
@@ -87,6 +89,7 @@ higher, so the host can always tell who answered.
 | 0x22 | `RELAY_FULL` | A node address | No room to queue the request for that node; retry later |
 | 0x23 | `RELAY_REFUSED` | A node address | The host may not send this through the receiver: `SYNC_BEACON` (the receiver is the only beacon source, section 7), a request over 64 bytes, or a command not allowed to every node at once (section 4.3) |
 | 0x24 | `DOWNLOAD_ACTIVE` | A node address | `SESS_READ` while another node is downloading through the receiver (section 4.4) |
+| 0x25 | `GPS_NOT_READY` | `R_SET_TIME` mode 0 | The GPS quality check has not passed long enough for a first step (section 7, GPS quality) |
 
 A response the receiver makes on a node's behalf carries that node's `addr` and the request's `id`
 and `seq`, and no payload. **Every request gets exactly one response**, from the node or from the
@@ -183,7 +186,7 @@ within 5 s gets the stored response and is not run again.
 | 0x82 | `R_SCAN` | u16 `duration_s` (0 = stop) | — |
 | 0x83 | `R_GET_NODES` | — | u8 `count`, u8 `node_id` × `count` |
 | 0x84 | `R_SET_NODES` | u8 `count` (0–8), u8 `node_id` × `count` | — |
-| 0x85 | `R_SET_TIME` | i64 `utc_us`, u8 `mode` (0 step to GPS, 1 GPS sample, 2 host clock) | i32 `offset_us`, u8 `applied` |
+| 0x85 | `R_SET_TIME` | i64 `utc_us`, u8 `mode` (0 step to GPS, 1 GPS sample, 2 host clock), u8 `fix_type`, u8 `num_sv`, u8 `gps_flags`, u32 `t_acc_ns` (GPS quality, section 7) | i32 `offset_us`, u8 `applied`, u8 `gps_quality` |
 | 0x86 | `R_GET_TIME` | — | see below |
 | 0x8E | `R_REBOOT` | — | — |
 | 0x8F | `R_ENTER_UF2` | — | — |
@@ -247,6 +250,8 @@ settings (section 6). An empty list means any SISMO node with a `node_id` from 1
 | i32 | `last_offset_us` | Offset of the last sample, receiver minus GPS |
 | i32 | `max_offset_us` | Largest offset (by magnitude, with its sign) since holding or free-running began; 0 otherwise |
 | i32 | `rate_ppb` | Rate correction now applied to the crystal, in parts per billion |
+| u8 | `gps_quality` | Of the last GPS sample: 0 not usable, 1 usable, 2 good (section 7, GPS quality) |
+| u8 | `gps_good_run` | GPS samples in a row of quality 2, up to 255. The first step (mode 0) needs `M` (10) |
 
 **`R_ENTER_UF2`**: reboots into the UF2 bootloader, as a double-tap on reset does, so the ZUBoard
 or the PC can update the receiver without touching it (**RP-6**). The Adafruit bootloader enters
@@ -294,7 +299,7 @@ in `R_GET_TIME`):
 | `time_source` | Name | Set by | UTC |
 | --- | --- | --- | --- |
 | 0 | none | Not set since boot | — |
-| 1 | GPS | `R_SET_TIME` modes 0 and 1, sent only once GPS reports a valid UTC time | GPS-exact, within the USB delay |
+| 1 | GPS | `R_SET_TIME` modes 0 and 1, used only when the GPS quality check passes (below) | A few ms (NAV-PVT latency and USB delay) |
 | 2 | host clock | `R_SET_TIME` mode 2: the host's own clock, for running **without GPS** | As good as the host's clock |
 
 - The host never sends its own clock as GPS time (modes 0 and 1); the receiver cannot check
@@ -315,7 +320,8 @@ the receiver stays in `clock_state` 0 (not set) and sends no beacons. Each node 
 own clock:
 
 - `REC_START` to each node, or `REC_START_ALL` with `start_at_us` = 0 (start now) to 0xFF.
-  Neither needs a synced clock.
+  Neither needs a synced clock. From node step 9 the request must set `allow_unsynced`, after the
+  user confirms (SISMO_receiver `timesync.md` section 5, decided 2026-12-28).
 - Block times are µs since that node's boot, with `TIME_SYNCED` clear (node log_format.md 3.3):
   exact for one node's own timeline, but not comparable between nodes or with UTC.
 - Preview events and downloads work as usual, and the host can stamp each preview event with its
@@ -357,7 +363,7 @@ on, so the nodes see nothing change. `hold_flags` gives the reasons, any number 
 | Bit | Reason | Starts | Ends |
 | --- | --- | --- | --- |
 | 0 | A node is recording | A node reports recording | No node records any more |
-| 1 | GPS lost | No valid GPS sample for `T_gps` (starting value 5 s; the backend sends one sample a second) | A valid sample again |
+| 1 | GPS lost | No GPS sample of quality 1 or 2 for `T_gps` (starting value 5 s; the backend sends one sample a second) | `M` (10) samples of quality 2 in a row |
 | 2 | Out of tolerance | Filtered offset from GPS above `E_max` (starting value 1 ms, the sync target) for `N` samples in a row (starting value 5), so one late sample (USB delay) never counts | Back under `E_max`, or corrected after the recording |
 
 - **Bit 0, recording:** the receiver stops taking corrections from GPS and holds its rate, so two
@@ -388,14 +394,50 @@ the session (GPS time, `offset_us`, `applied`). Afterwards:
   UTC can be fixed afterwards too;
 - node-to-node alignment needs none of this: all nodes follow the same receiver clock.
 
+**GPS quality** (**RP-13**, decided by Denis 2026-12-28; the check is in the receiver). The PLL
+of section 7 never starts, and never takes a sample, on a GPS time the module itself does not
+trust. The backend copies the module's own quality fields into every mode 0 and mode 1
+`R_SET_TIME`, and the receiver grades each sample:
+
+| `R_SET_TIME` field | From (u-blox M10, UBX-21035062) | Meaning |
+| --- | --- | --- |
+| `fix_type` | NAV-PVT `fixType` | 0 no fix, 1 dead reckoning only, 2 2D, 3 3D, 4 GNSS + dead reckoning, 5 time only |
+| `num_sv` | NAV-PVT `numSV` | Satellites used in the solution |
+| `gps_flags` bit 0 | NAV-PVT `valid.validDate` | Valid UTC date |
+| `gps_flags` bit 1 | NAV-PVT `valid.validTime` | Valid UTC time of day |
+| `gps_flags` bit 2 | NAV-PVT `valid.fullyResolved` | UTC time of day fully resolved, no seconds uncertainty |
+| `gps_flags` bit 3 | NAV-PVT `flags.gnssFixOK` | Valid fix, within the module's DOP and accuracy masks |
+| `gps_flags` bit 4 | NAV-TIMEUTC `valid.validUTC` | Valid UTC: leap seconds known. NAV-PVT has no such flag, and the M10 interface description says `fullyResolved` "cannot be used to check if time is completely solved"; the backend enables NAV-TIMEUTC and uses the one of the same epoch (same `iTOW`) |
+| `t_acc_ns` | NAV-PVT `tAcc` | The module's time accuracy estimate, ns |
+
+| `gps_quality` | Name | Condition (starting values, set in R6) |
+| --- | --- | --- |
+| 2 | good | `gps_flags` bits 0–4 all set, `fix_type` 3 or 4, `num_sv` ≥ 6, `t_acc_ns` ≤ 1,000 |
+| 1 | usable | `gps_flags` bits 0–4 all set, `fix_type` 3 or 4, `num_sv` ≥ 4, `t_acc_ns` ≤ 10,000 |
+| 0 | not usable | Anything else |
+
+- **Starting needs good GPS for a while:** the first step (mode 0) is accepted only if that sample
+  is good and the `M` samples before it (starting value 10, so 10 s) were all good:
+  `gps_good_run` in `R_GET_TIME` tells the host when. Otherwise `GPS_NOT_READY`, nothing changes.
+  The host sends mode 1 samples from boot, whatever their quality, so the receiver can count.
+- **Locking and locked:** a sample of quality 1 or 2 is applied; quality 0 is measured and logged,
+  never applied, and does not count as a GPS sample for `T_gps`: 5 s of it is GPS lost (hold bit 1).
+- **Leaving GPS lost** needs `M` good samples in a row again, not the first usable one.
+- The two levels (6 and 4 satellites, 1 and 10 µs) give hysteresis: the clock starts only on a
+  strong fix, and is not dropped at once when a few satellites go behind a building.
+- These fields say the module's time is good (tens of ns). They say nothing of the NAV-PVT message
+  latency and the USB delay, which limit the receiver's UTC to a few ms; the lower-envelope filter
+  handles those.
+- Mode 2 (host clock): the quality fields are sent as 0 and ignored; `gps_quality` is 0.
+
 **`R_SET_TIME`**: `utc_us` is the time when the receiver gets the frame. The response gives
-`offset_us`, the receiver clock minus `utc_us` before any change, and `applied` (1 if the sample
-or step was used, 0 if only measured).
+`offset_us`, the receiver clock minus `utc_us` before any change, `applied` (1 if the sample
+or step was used, 0 if only measured) and `gps_quality` (0, 1 or 2, as graded above).
 
 | `mode` | Allowed | Refused |
 | --- | --- | --- |
-| 0, step to GPS time | Before beacons start. Once beacons run, only while no node records: the receiver tells the nodes to drop their sync and start over, and goes to locking | While any node records: status `RECORDING` (0x04) |
-| 1, GPS correction sample | Always. Applied in locking and locked; measured only in holding and free-running (`applied` = 0). Free-running stays free-running: GPS samples never switch the source on their own | — |
+| 0, step to GPS time | Before beacons start. Once beacons run, only while no node records: the receiver tells the nodes to drop their sync and start over, and goes to locking | While any node records: status `RECORDING` (0x04). GPS quality not ready (this sample not quality 2, or fewer than `M` quality-2 samples in a row): `GPS_NOT_READY` (0x25) |
+| 1, GPS correction sample | Always. Applied in locking and locked if its quality is at least 1 (usable); measured only in holding and free-running (`applied` = 0). Free-running stays free-running: GPS samples never switch the source on their own. Not set: only counted for `gps_good_run` | — |
 | 2, set from the host clock (no GPS) | When not set, or while no node records (nodes told to drop their sync if beacons run). Goes to free-running, `time_source` 2 | While any node records: status `RECORDING` |
 
 - The receiver's UTC is good to a few ms with NAV-PVT, to measure: the GPS message latency the
@@ -469,7 +511,7 @@ on wire:   00  03 07 07 06 23 01 20 1d be  00
 | RP-2 | CRC over the envelope | None: the frame's own CRC and `len` plus USB's packet CRC cover it (section 2) |
 | RP-3 | Fan-out to every node | `addr` 0xFF: the receiver sends the request to each node, each answers with its own address. **Changed:** erase, DFU, `SET_IDENTITY` and `SESS_READ` to 0xFF are refused (`RELAY_REFUSED`) and reach no node; one frame never erases, updates or renumbers every node (section 4.3) |
 | RP-4 | Which nodes to connect (was handoff §7) | A list of `node_id`s in settings; empty = any SISMO node with an ID |
-| RP-5 | Who owns the time base (was handoff §7) | The ZUBoard sets the receiver clock from GPS UTC; the receiver beacons it to the nodes. **Changed:** first setting only from a valid GPS time; receiver clock tuned like a PLL before recording (acquire, lock, track); step only before beacons start or while no node records (the nodes then drop their sync); slew only once beacons run; GPS corrections held while any node records; clock state not set / locking / locked / holding (section 7) |
+| RP-5 | Who owns the time base (was handoff §7) | The ZUBoard sets the receiver clock from GPS UTC; the receiver beacons it to the nodes. **Changed:** first setting only from a valid GPS time (defined by RP-13); receiver clock tuned like a PLL before recording (acquire, lock, track); step only before beacons start or while no node records (the nodes then drop their sync); slew only once beacons run; GPS corrections held while any node records; clock state not set / locking / locked / holding (section 7) |
 | RP-6 | Updating the receiver | `R_ENTER_UF2`, so the ZUBoard or PC can start the UF2 bootloader without a double-tap |
 | RP-7 | Log (was handoff §7) | A second CDC-ACM port, text, interface 2; the relay on interface 0 |
 | RP-8 | `PREVIEW_FFT` to SISMO_web `spectrum` (was handoff §7, RD-1 follow-up) | In the SISMO_web backend; the receiver forwards node frames unchanged |
@@ -498,6 +540,12 @@ Also decided:
 | --- | --- | --- |
 | RP-12 | Recording without any clock ("grab" mode) | No `R_SET_TIME`: the receiver stays not set and sends no beacons; nodes record on their own clock (µs since boot, `TIME_SYNCED` clear). No new command; the default after boot, back to it by `R_REBOOT` |
 
+**Decided 2026-12-28 (R6):**
+
+| # | Question | Decision |
+| --- | --- | --- |
+| RP-13 | When GPS time is good enough for the clock | The receiver checks it: `R_SET_TIME` modes 0 and 1 carry NAV-PVT `fixType`, `numSV`, `tAcc`, the `validDate`, `validTime`, `fullyResolved` and `gnssFixOK` flags, and NAV-TIMEUTC `validUTC`. Graded good (≥ 6 satellites, `tAcc` ≤ 1 µs) or usable (≥ 4, ≤ 10 µs), both needing all flags and a 3D fix. First step only after `M` (10) good samples in a row (`GPS_NOT_READY` otherwise); not usable samples are never applied and count as GPS lost; leaving GPS lost needs `M` good again. Starting values, set in R6 (section 7) |
+
 **Node protocol change needed (to propose in SISMO_node, with node step 9):** a way for the
 receiver to tell the nodes to drop their sync after a step (proposal: a u8 `epoch` in
 `SYNC_BEACON`, section 7). Every other decision needs no change to the node protocol.
@@ -508,5 +556,6 @@ receiver to tell the nodes to drop their sync after a step (proposal: a u8 `epoc
   and unwraps by `addr`, so every existing command and the download work through the receiver
   unchanged. Proposed: `--receiver [--node <node_id>]`.
 - The SISMO_web backend reads the same port: preview events by `addr` (via the node's wheel),
-  `R_NODE_STATE` for which sensors are present, and `R_SET_TIME` from GPS: the first one once
-  GPS reports a valid time, then periodic correction samples (mode 1).
+  `R_NODE_STATE` for which sensors are present, and `R_SET_TIME` from GPS: mode 1 samples once a
+  second from boot, with the NAV-PVT and NAV-TIMEUTC quality fields (RP-13), and the first step
+  (mode 0) once `gps_good_run` reaches `M`.

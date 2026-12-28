@@ -21,6 +21,7 @@ SISMO_node):
 - §6 and §10: a session keeps the time base it started on; an unsynced start needs
   `allow_unsynced` (user confirmation); beacons measured only during an unsynced session;
   `SYNC_DEGRADED` after the holdover limit in a synced session, kept to the end of the session; a new receiver clock (new `boot_id` in the beacon) ignored while recording.
+- §4.3: GPS quality gate before the receiver's PLL (RP-13).
 
 Contents:
 1. All the clocks at a glance
@@ -252,7 +253,12 @@ timestamp (an anchor point, a USB arrival) is exact arithmetic.
 ### 4.3 The locking mechanism (like a PLL)
 
 ```
-                    GPS samples, 1/s ─► offset_k = receiver_utc(arrival_k) − utc_us_k
+   GPS samples, 1/s, each with the module's quality (NAV-PVT, NAV-TIMEUTC)
+                                                   │
+             quality gate: 2 good / 1 usable / 0 not usable (RP-13)
+               0 ─► measured and logged, never applied; counts as GPS lost
+                                                   │ 1 or 2
+                    offset_k = receiver_utc(arrival_k) − utc_us_k
                                                    │
                                    lower envelope: min of each 5 samples
                                                    │
@@ -260,23 +266,41 @@ timestamp (an anchor point, a USB arrival) is exact arithmetic.
  R_SET_  │ 1 ACQUIRE    │ ────────► │ 1 LOCK       │ ────────► │ 2 LOCKED     │
  TIME ──►│ line fit:    │           │ PI loop,     │           │ (track)      │
  mode 0  │ step u0, set │           │ slew ≤ 50 ppm│           │ PI slower,   │
-         │ r at once    │           │ τ ≈ 30 s     │           │ slew ≤ 5 ppm │
-         └──────────────┘           └──────────────┘           └──────┬───────┘
-          no beacons                 no beacons          beacons start │ a node records,
-                                                                       │ GPS lost (5 s), or
-                                                         ┌─────────────▼─────┐ offset > 1 ms
+ after   │ r at once    │           │ τ ≈ 30 s     │           │ slew ≤ 5 ppm │
+ 10 good └──────────────┘           └──────────────┘           └──────┬───────┘
+ in a row no beacons                 no beacons          beacons start │ a node records,
+ (else                                                                 │ GPS lost (5 s), or
+ GPS_NOT_READY)                                          ┌─────────────▼─────┐ offset > 1 ms
                                                          │ 3 HOLDING          │ for 5 samples
                                                          │ r frozen, samples  │
                                                          │ only measured      │
                                                          └────────────────────┘
+                                             GPS lost ends after 10 good samples in a row
 ```
+
+**GPS quality gate** (decided by Denis 2026-12-28, `relay_protocol.md` section 7, RP-13). The
+receiver grades every GPS sample from the module's own fields, which the backend copies into
+`R_SET_TIME`:
+
+| Grade | Flags (all needed for 1 and 2) | Fix | Satellites (`numSV`) | `tAcc` |
+| --- | --- | --- | --- | --- |
+| 2 good | NAV-PVT `validDate`, `validTime`, `fullyResolved`, `gnssFixOK`; NAV-TIMEUTC `validUTC` (leap seconds known) | 3D (3), or GNSS + dead reckoning (4) | ≥ 6 | ≤ 1 µs |
+| 1 usable | Same | Same | ≥ 4 | ≤ 10 µs |
+| 0 not usable | Anything else | | | |
+
+- Starting needs 10 good samples in a row (10 s); keeping needs usable ones. The two levels are
+  hysteresis: start on a strong fix, keep going when a few satellites hide behind a building.
+- `validUTC` is from NAV-TIMEUTC because NAV-PVT has no "leap seconds known" flag: before the
+  module knows them, its UTC can be off by whole seconds.
+- The gate checks the module's time (tens of ns), not the message latency or USB delay (a few ms
+  together, handled by the lower envelope).
 
 | State | What the clock does | GPS samples | Beacons |
 | --- | --- | --- | --- |
-| 0 not set | Nothing | — | None (grab mode, §10) |
-| 1 locking: acquire | Line fit over 20 s, then step and rate set at once | Applied | None |
-| 1 locking: lock | PI, slew only; locked when \|offset\| < 200 µs for 10 points and r moved < 1 ppm in 30 s | Applied | None |
-| 2 locked | PI, slower, slew ≤ 5 ppm | Applied | Sent |
+| 0 not set | Nothing | Graded and counted (10 good in a row allow mode 0) | None (grab mode, §10) |
+| 1 locking: acquire | Line fit over 20 s, then step and rate set at once | Applied if usable or good | None |
+| 1 locking: lock | PI, slew only; locked when \|offset\| < 200 µs for 10 points and r moved < 1 ppm in 30 s | Applied if usable or good | None |
+| 2 locked | PI, slower, slew ≤ 5 ppm | Applied if usable or good | Sent |
 | 3 holding | Runs at its last rate, unchanged | Measured, logged, not applied | Sent |
 | 4 free-running | Host clock (no GPS), never corrected | Measured, not applied | Sent |
 

@@ -1,7 +1,7 @@
 # Time sync — design proposal (R6, with node step 9)
 
 **Status: draft proposal for Denis (2026-12-24). Decided so far (2026-12-28): the recording
-rules of section 5, the `REC_START` flags and `boot_id` of section 6. The rest is not decided yet.** The proposals are
+rules of section 5, the `REC_START` flags and `boot_id` of section 6, the GPS quality gate of section 4. The rest is not decided yet.** The proposals are
 numbered TS-1 to TS-8 (section 9). The interface and the clock rules are already decided
 (`relay_protocol.md` section 7, RP-5 and RP-9 to RP-12) and are not reopened. This document
 proposes the method: how the nodes follow the receiver clock, and how the receiver clock follows GPS.
@@ -101,6 +101,13 @@ Converting an anchor time is exact arithmetic, with nothing read "now".
 arrival on the controller clock in the USB receive callback, not in the relay thread (up to 100 ms
 late). USB and host delays only add time, so the filter keeps the **lower envelope**: the smallest
 offset in each 5-sample group. That removes one-off late samples (RP-10 already asks for that).
+
+**GPS quality gate** (decided by Denis 2026-12-28, `relay_protocol.md` section 7, RP-13). Each
+sample carries the module's own quality (NAV-PVT `fixType`, `numSV`, `tAcc`, validity flags, and
+NAV-TIMEUTC `validUTC` for the leap seconds) and is graded good (≥ 6 satellites, `tAcc` ≤ 1 µs),
+usable (≥ 4, ≤ 10 µs) or not usable. Acquire starts only after `M` = 10 good samples in a row;
+not usable samples never enter the filter and count as GPS lost; leaving GPS lost needs `M` good
+again. Host-tested with the rest of the loop (simulated fixes that degrade and recover).
 
 | Phase (`clock_state`) | Method | Leaves when | Starting values |
 | --- | --- | --- | --- |
@@ -247,7 +254,7 @@ host-clock mode (2) on the bench.
 | # | Proposal | Where |
 | --- | --- | --- |
 | TS-1 | Sync method D (anchor points), B as fallback. Amends RD-4 | Node first (SISMO_node), then here |
-| TS-2 | Receiver GPS loop: model, lower envelope of 5, acquire 20 s, lock and track PI, slew 50 / 5 ppm | Here |
+| TS-2 | Receiver GPS loop: model, lower envelope of 5, acquire 20 s, lock and track PI, slew 50 / 5 ppm. **Decided:** GPS quality gate in the receiver (RP-13) | Here |
 | TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min. **Decided:** a session keeps its starting time base; unsynced: beacons measured only; synced past the holdover limit: `SYNC_DEGRADED` | Node |
 | TS-4 | `SYNC_BEACON` 20 bytes: `event_counter`, `epoch`, `flags`, `boot_id`; protocol version up. **Decided:** `boot_id`, a new receiver clock ignored while recording; `REC_START` / `REC_START_ALL` `start_flags` bit 0 `allow_unsynced` | Node first |
 | TS-5 | One beacon a second per node, staggered by 250 ms | Here |
