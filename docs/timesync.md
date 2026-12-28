@@ -1,6 +1,7 @@
 # Time sync — design proposal (R6, with node step 9)
 
-**Status: draft proposal for Denis (2026-12-24). Nothing here is decided yet.** The proposals are
+**Status: draft proposal for Denis (2026-12-24). Decided so far (2026-12-28): the recording
+rules of section 5 and the `REC_START` flags of section 6. The rest is not decided yet.** The proposals are
 numbered TS-1 to TS-8 (section 9). The interface and the clock rules are already decided
 (`relay_protocol.md` section 7, RP-5 and RP-9 to RP-12) and are not reopened. This document
 proposes the method: how the nodes follow the receiver clock, and how the receiver clock follows GPS.
@@ -138,9 +139,31 @@ proposal stays, with smaller numbers:
 - **Track (and recording):** the same fit; corrections slewed only, capped at 20 ppm (handoff §11
   unchanged; µs corrections need far less).
 - **Missed beacons:** holdover at the last rate. At 1 ppm of rate error, 60 s costs 60 µs. "Locked"
-  clears after 60 s without a beacon. `TIME_SYNCED` stays set in the blocks for up to 5 min of
-  holdover (under 1 ms at 3 ppm). Both are set after measuring the crystal drift.
+  clears after 60 s without a beacon. The holdover limit for the blocks is 5 min (under 1 ms at
+  3 ppm), see the recording rules below. Both are set after measuring the crystal drift.
 - `GET_TIME` `sync_state`: 0 none, 1 acquiring, 2 locked (handoff §11 already proposes this).
+
+**Recording and the time base (decided by Denis, 2026-12-28; node changes, to propose in
+SISMO_node):**
+
+- **A session keeps the time base it started on, for every block, until it stops.** It never
+  locks while recording.
+- **Started unsynced** (node not locked): every block has `TIME_SYNCED` clear and is in µs since
+  boot. Beacons that arrive during the session are **measured only**: the node keeps fitting its
+  pairs but does not apply them (no acquire, no step, no switch to receiver time). So it is
+  locked as soon as the session stops.
+- **Starting unsynced needs a confirmation from the node's client:** `REC_START` and
+  `REC_START_ALL` answer `NOT_SYNCED` when the node is not locked, unless the request sets
+  `allow_unsynced` (section 6). The host warns ("not locked to the receiver clock") and asks the
+  user before resending with the flag. That holds for every client, also SISMO_web over the PC's
+  Bluetooth, where the node is never synced. A future `start_at_us` still needs a lock, flag or not.
+- **Started synced:** tracks by slew only (≤ 20 ppm), never a step. `TIME_SYNCED` stays set in
+  every block of the session, also in holdover, because the blocks stay on receiver time (the
+  node converts at its last rate). Blocks begun after the holdover limit (starting value 5 min
+  without a beacon) also get the new block flag **`SYNC_DEGRADED`** (log_format.md 3.2, bit 3):
+  still receiver time, but its accuracy is no longer guaranteed. A log format change.
+  **Not decided yet (proposal):** once set, `SYNC_DEGRADED` stays set for the rest of the
+  session, even if beacons return, since the node only slews back and the error shrinks slowly.
 
 ## 6. Beacon (node protocol change, proposal TS-4)
 
@@ -159,6 +182,24 @@ proposal stays, with smaller numbers:
 - With B, `event_counter` is unused (sent as 0, flags bit 7 set): one format serves both.
 - The 16-bit event counter wraps after 33 min at 30 ms. The node only matches it against its ring
   of the last few seconds, so a wrap does not matter.
+
+**`REC_START` (0x20) and `REC_START_ALL` (0x21) get a flags byte** (decided by Denis 2026-12-28,
+section 5; node protocol change, to propose in SISMO_node with the beacon):
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u32 | `session_id` | As now |
+| u32 | `duration_s` | As now |
+| char[12] | `name` | As now |
+| u8 | `start_flags` | **New.** Bit 0 `allow_unsynced`: start even if the node is not locked. Other bits 0 |
+| i64 | `start_at_us` | `REC_START_ALL` only, as now |
+
+- Not locked and bit 0 clear: `NOT_SYNCED`, nothing started. The host warns and asks the user,
+  then resends with bit 0 set.
+- A future `start_at_us` needs a lock whatever bit 0 says (`NOT_SYNCED`).
+- Locked: bit 0 makes no difference.
+- A request in today's form (no `start_flags`) is read as bit 0 clear. The `protocol` version
+  goes up with the beacon change, so the PC tool and SISMO_web know to send the new form.
 
 ## 7. Beacon schedule (proposal TS-5)
 
@@ -195,8 +236,8 @@ host-clock mode (2) on the bench.
 | --- | --- | --- |
 | TS-1 | Sync method D (anchor points), B as fallback. Amends RD-4 | Node first (SISMO_node), then here |
 | TS-2 | Receiver GPS loop: model, lower envelope of 5, acquire 20 s, lock and track PI, slew 50 / 5 ppm | Here |
-| TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min | Node |
-| TS-4 | `SYNC_BEACON` 16 bytes: `event_counter`, `epoch`, `flags`; protocol version up | Node first |
+| TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min. **Decided:** a session keeps its starting time base; unsynced: beacons measured only; synced past the holdover limit: `SYNC_DEGRADED` | Node |
+| TS-4 | `SYNC_BEACON` 16 bytes: `event_counter`, `epoch`, `flags`; protocol version up. **Decided:** `REC_START` / `REC_START_ALL` `start_flags` bit 0 `allow_unsynced` | Node first |
 | TS-5 | One beacon a second per node, staggered by 250 ms | Here |
 | TS-6 | Measure the end result with the wire (whole-second toggles), plus the delay for B | Both |
 | TS-7 | `--fake-gps` test option in the PC tool, or not | Denis |

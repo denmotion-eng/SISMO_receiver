@@ -15,6 +15,13 @@ Changes since 2026-12-24 (all built, in SISMO_node and SISMO_web; nothing change
   puts live data on UTC from arrival times, and puts flash data on UTC from `GET_TIME` reads at
   the start and stop of a recording (§8). That is the timing in use until R6.
 
+Changes on 2026-12-28 (documentation; decisions by Denis, node changes still to propose in
+SISMO_node):
+- §3: how `t0_us` is computed from the INT1 edge, and what `timebase_from_local()` does.
+- §6 and §10: a session keeps the time base it started on; an unsynced start needs
+  `allow_unsynced` (user confirmation); beacons measured only during an unsynced session;
+  `SYNC_DEGRADED` after the holdover limit in a synced session.
+
 Contents:
 1. All the clocks at a glance
 2. The ADXL313 and the INT1 timestamp (node, built)
@@ -149,15 +156,50 @@ TIMER2 local µs ──► timebase_from_local() ──► t0_us of a block / t_
 ```
 
 - **Flash blocks:** 676 samples each (≈205 ms at 3296 Hz). The header holds `t0_us`, the time of
-  the block's first sample. Each block's `t0_us` is computed from an INT1 edge, so errors **never
-  add up** from block to block.
+  the block's first sample. It is **computed from** an INT1 edge, not the captured TIMER2 value
+  itself: a block holds 42.25 drains of 16 samples, so its first sample can be anywhere in a
+  drain.
+
+  ```
+  t0_us = timebase_from_local( t_edge + (k − 15) × period )
+
+    t_edge   TIMER2 capture of the INT1 edge of the drain holding the block's first sample
+    k        place of that sample in the drain: 0–15 (a little more if samples arrived
+             during the FIFO read)
+    period   measured sample period (§2), not the nominal rate
+  ```
+
+  - Each drain is anchored to its own edge, so errors **never add up** from block to block. The
+    extrapolation is at most 15 periods (≈4.5 ms) at a rate known to about 0.05 ppm: under 1 ns.
+  - Exceptions (§2): after an overrun the drain is timed from "now" (`ts_capture_now()`) instead
+    of the edge; after a missed edge it continues from the previous drain's prediction.
+  - Code (SISMO_node): `t_edge − 15 × period` in `src/sampling/sampling.c`, then + period per
+    sample in `prv_emit()`. `log_store_append()` (`src/log/log_store.c`) also adds
+    `i × 1e6 / rate_hz` at the **nominal** rate for a block starting inside an append; today that
+    term is always 0, because the recorder splits its chunks at block boundaries. A change to that
+    chunking would let the nominal rate (3 % off) into `t0_us` (to fix in SISMO_node if it ever
+    matters).
 - **The `rate_hz` in the header is nominal** (1600 or 3200). Readers time sample *i* by
   interpolating between this block's `t0_us` and the next block's (log_format.md 3.3), never as
   `t0_us + i / rate_hz`.
 - **Preview frames** take their times from the same sample chunks (`t_first_us` of each chunk), so
   block and preview times are on the **same** time base (§7).
-- `timebase_from_local()` is the single place where step 9 plugs in the sync. Its callers do not
-  change.
+- **`timebase_from_local()` is the single place where step 9 plugs in the sync**
+  (SISMO_node `src/timesync/timebase.h`). It takes local time (µs since boot, TIMER2) and returns
+  the time that leaves the node, plus a `synced` flag. Every node time goes through it, from two
+  callers only:
+  - `prv_emit()` (`src/sampling/sampling.c`): `t_first_us` of each sample chunk, from which the
+    block `t0_us` and the preview times come;
+  - `prv_now_us()` (`src/protocol/proto_service.c`): `GET_TIME` `now_us` and a session's
+    `start_us`.
+
+  Today it returns its input unchanged, `synced` = false. In step 9 only its body changes: it
+  applies the offset and rate fitted from the beacons (§6), `utc = local + offset + rate ×
+  (local − t_ref)`, and sets `synced` once the node is locked. The sampling, recorder, log store,
+  block format (`t0_us`, `TIME_SYNCED` already exist), preview and protocol code do not change.
+  The mapping is applied to the first sample of each chunk, and the rest of the chunk follows at
+  the local measured period, so the sync's rate correction is left out within a chunk: a chunk
+  lasts a few ms, and a 20 ppm slew over 5 ms is 0.1 µs.
 - **One clock for every node time (built, decided 2026-12-25).** `GET_TIME` (`now_us`) and a
   session's `start_us` read the same TIMER2 base, through `sampling_local_us()`: the 32-bit timer
   value, with the uptime clock used only to choose its 71.6 min wrap (`timebase_extend_us()`).
@@ -333,9 +375,28 @@ Two crystals, so one more tie:
 | 0 none | Local time, `TIME_SYNCED` clear | — |
 | 1 acquiring | After 3 beacons: fit offset and rate, step allowed (not recording) | 3 s |
 | 2 locked | Line fit over the last 16 pairs; locked when residuals < 20 µs RMS and the rate moves < 0.5 ppm over 8 beacons | 16 s window |
-| — recording | Same fit, corrections slewed only (≤ 20 ppm), never a step, so `t0_us` never jumps | |
-| — no beacons | Holdover at the last rate; "locked" clears after 60 s; `TIME_SYNCED` kept up to 5 min | Set after measuring drift |
+| — recording, started synced | Same fit, corrections slewed only (≤ 20 ppm), never a step, so `t0_us` never jumps | |
+| — recording, started unsynced | Stays on local time, `TIME_SYNCED` clear, to the end of the session. Beacons measured (pairs fitted), never applied | |
+| — no beacons | Holdover at the last rate; "locked" clears after 60 s. In a synced session `TIME_SYNCED` stays set; blocks begun after 5 min also get `SYNC_DEGRADED` | Set after measuring drift |
 | — new `epoch` | Receiver clock stepped: drop the sync, acquire again (only allowed when not recording) | |
+
+**A session keeps the time base it started on, for every block, until it stops** (decided by
+Denis 2026-12-28; node changes, `timesync.md` sections 5 and 6):
+
+```
+ REC_START / REC_START_ALL
+        │
+   node locked? ── yes ──► start, every block TIME_SYNCED, tracked by slew
+        │                         └─ > 5 min without beacons: later blocks also SYNC_DEGRADED
+        no
+        │
+   allow_unsynced set? ── no ──► NOT_SYNCED: the host warns "not locked to the receiver
+        │                        clock" and asks the user; on OK it resends with the flag
+        yes
+        │
+   start now (a future start_at_us is refused anyway): every block local time, TIME_SYNCED
+   clear; beacons measured only, so the node is locked as soon as the session stops
+```
 
 `REC_START_ALL` with a future `start_at_us` is accepted only when locked (`NOT_SYNCED` otherwise),
 so all four nodes start from the same clock.
@@ -507,10 +568,10 @@ did not require it).
 
 | Situation | What happens | Times in the data |
 | --- | --- | --- |
-| PC Bluetooth, no receiver (SISMO_web `--source ble`, built) | No beacons; the backend reads `GET_TIME` at the start and stop of a recording | Each node: µs since its boot, `TIME_SYNCED` clear; put on UTC by the backend (§8.3, §8.4), tens of ms between nodes |
-| Grab mode: no `R_SET_TIME` (RP-12) | No beacons. `REC_START` or `REC_START_ALL` with "start now" | Each node: µs since its boot, `TIME_SYNCED` clear; exact per node, not comparable between nodes |
+| PC Bluetooth, no receiver (SISMO_web `--source ble`, built) | No beacons; the backend reads `GET_TIME` at the start and stop of a recording. Once `allow_unsynced` exists (node step 9), each start needs the user's confirmation | Each node: µs since its boot, `TIME_SYNCED` clear; put on UTC by the backend (§8.3, §8.4), tens of ms between nodes |
+| Grab mode: no `R_SET_TIME` (RP-12) | No beacons. `REC_START` or `REC_START_ALL` with "start now", after the user confirms (`allow_unsynced`) | Each node: µs since its boot, `TIME_SYNCED` clear; exact per node, not comparable between nodes |
 | No GPS: host clock (mode 2, RP-9) | Free-running, beacons sent | Nodes synced to each other as usual; UTC as good as the host clock, session labelled |
 | GPS lost during a drive | Receiver holds (bit 1), beacons go on | Nodes unaffected; UTC curve has a gap, interpolated (§8.2) |
-| Receiver reboots | Beacons stop, then come back with a new clock | Nodes hold over; after the timeout they acquire again (not while recording: they keep holdover and `TIME_SYNCED` for up to 5 min) |
+| Receiver reboots | Beacons stop, then come back with a new clock | Nodes hold over; after the timeout they acquire again (not while recording: a synced session stays on receiver time at the last rate, `TIME_SYNCED` set, `SYNC_DEGRADED` after 5 min) |
 | One node loses its link | That node holds over; reconnects in about 1.5 s (R5) | Its `t0_us` stays on the synced base within the holdover error |
-| Node reboots | Local time restarts at 0; acquires again from beacons | Blocks before sync have `TIME_SYNCED` clear |
+| Node reboots | Local time restarts at 0; acquires again from beacons | A session started before the lock (with the user's confirmation) stays on local time to its end, `TIME_SYNCED` clear |
