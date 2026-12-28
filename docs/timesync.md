@@ -115,7 +115,8 @@ offset in each 5-sample group. That removes one-off late samples (RP-10 already 
 - Host clock (mode 2, free-running): `u0` set once, `r` = 0, never corrected (RP-9).
 - `T_gps` = 5 s, `E_max` = 1 ms and `N` = 5 (RP-10) are kept as starting values.
 - Error between nodes does not depend on GPS at all: all nodes follow this one clock. GPS quality
-  only sets how close it is to true UTC: about the USB delay, about 1 ms (as RP-5 already says).
+  only sets how close it is to true UTC: a few ms with NAV-PVT, to measure (the GPS message
+  latency the backend estimates, plus the USB delay, `clocks.md` 4.1).
 - Host-tested on `native_sim` with simulated GPS samples (delay noise, crystal drift, gaps, a
   jumped fix).
 

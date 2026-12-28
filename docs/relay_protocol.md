@@ -398,9 +398,11 @@ or step was used, 0 if only measured).
 | 1, GPS correction sample | Always. Applied in locking and locked; measured only in holding and free-running (`applied` = 0). Free-running stays free-running: GPS samples never switch the source on their own | — |
 | 2, set from the host clock (no GPS) | When not set, or while no node records (nodes told to drop their sync if beacons run). Goes to free-running, `time_source` 2 | While any node records: status `RECORDING` |
 
-- The USB delay (about 1 ms, varying) does not matter for the sync between the nodes: they all
-  follow the receiver's clock, whatever its offset from UTC. It only shifts the node data against
-  the GPS track by about a millisecond, far below what the speed plot can show.
+- The receiver's UTC is good to a few ms with NAV-PVT, to measure: the GPS message latency the
+  backend estimates, plus the USB delay (about 1 ms, varying) (`clocks.md` 4.1). That does not
+  matter for the sync between the nodes: they all follow the receiver's clock, whatever its
+  offset from UTC. It only shifts the node data against the GPS track by a few ms, far below
+  what the speed plot can show.
 
 **Telling the nodes to drop their sync needs a node protocol change.** Today `SYNC_BEACON` has
 no way to say "the time base changed, acquire again"; a node in track would slew slowly toward
