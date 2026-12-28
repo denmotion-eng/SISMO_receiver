@@ -1,7 +1,7 @@
 # Time sync — design proposal (R6, with node step 9)
 
 **Status: draft proposal for Denis (2026-12-24). Decided so far (2026-12-28): the recording
-rules of section 5 and the `REC_START` flags of section 6. The rest is not decided yet.** The proposals are
+rules of section 5, the `REC_START` flags and `boot_id` of section 6. The rest is not decided yet.** The proposals are
 numbered TS-1 to TS-8 (section 9). The interface and the clock rules are already decided
 (`relay_protocol.md` section 7, RP-5 and RP-9 to RP-12) and are not reopened. This document
 proposes the method: how the nodes follow the receiver clock, and how the receiver clock follows GPS.
@@ -164,6 +164,14 @@ SISMO_node):**
   still receiver time, but its accuracy is no longer guaranteed. A log format change.
   Once set, `SYNC_DEGRADED` stays set for the rest of the session, even if beacons return,
   since the node only slews back and the error shrinks slowly (decided by Denis 2026-12-28).
+- **A new receiver clock while recording is ignored** (decided by Denis 2026-12-28). After a
+  receiver reboot its clock starts again from a new setting, and the receiver cannot know at
+  once that a node records. Each beacon carries the receiver's `boot_id` (section 6). The node
+  keeps the `boot_id` of the clock it locked to. While recording, beacons with another
+  `boot_id` are measured only, like the beacons of an unsynced session: the session stays in
+  holdover on its old clock, `SYNC_DEGRADED` follows after the holdover limit as usual, and the
+  node acquires the new clock as soon as the session stops. Not recording: a new `boot_id`
+  means drop the sync and acquire again, as a new `epoch` does.
 
 ## 6. Beacon (node protocol change, proposal TS-4)
 
@@ -176,12 +184,16 @@ SISMO_node):**
 | u16 | `event_counter` | **New.** The connection event of this link whose anchor `central_time_us` gives (D) |
 | u8 | `epoch` | **New** (the RP-5 proposal). Incremented at each step after beacons started; a new value means "drop your sync and acquire again" |
 | u8 | `flags` | **New.** Bit 0 `time_source` is GPS (else host clock); bit 1 receiver holding; bit 7 queue-time stamp (B, `event_counter` unused). Bits 0–1 for the node log only |
+| u32 | `boot_id` | **New** (decided 2026-12-28). Random, drawn by the receiver at each boot (hardware RNG); names the receiver clock the beacon comes from. A different value means a new clock (section 5) |
 
-- The 12-byte form of today becomes 16 bytes. A node that sees the 12-byte form ignores it. The
+- The 12-byte form of today becomes 20 bytes. A node that sees the 12-byte form ignores it. The
   `protocol` version in `GET_VERSION` goes up, so the receiver knows which form to send.
 - With B, `event_counter` is unused (sent as 0, flags bit 7 set): one format serves both.
 - The 16-bit event counter wraps after 33 min at 30 ms. The node only matches it against its ring
   of the last few seconds, so a wrap does not matter.
+- `boot_id` and `epoch` differ: `epoch` counts the steps of one receiver clock (one boot),
+  `boot_id` tells one boot from another. A random 32-bit value repeats by chance about once in
+  4 billion boots.
 
 **`REC_START` (0x20) and `REC_START_ALL` (0x21) get a flags byte** (decided by Denis 2026-12-28,
 section 5; node protocol change, to propose in SISMO_node with the beacon):
@@ -205,7 +217,7 @@ section 5; node protocol change, to propose in SISMO_node with the beacon):
 
 - One beacon a second to each ready node, staggered by 250 ms between slots, so they never pile up.
   Each uses the newest anchor of that link (at most one interval old).
-- Write without response on Command, like today. 16 bytes, so the airtime cost is negligible
+- Write without response on Command, like today. 20 bytes, so the airtime cost is negligible
   (preview: 1.4 kB/s).
 - During a download it goes on as usual. With D the interval change does not matter.
 - The host may not send `SYNC_BEACON` (RP-5, `RELAY_REFUSED`), as already built.
@@ -237,7 +249,7 @@ host-clock mode (2) on the bench.
 | TS-1 | Sync method D (anchor points), B as fallback. Amends RD-4 | Node first (SISMO_node), then here |
 | TS-2 | Receiver GPS loop: model, lower envelope of 5, acquire 20 s, lock and track PI, slew 50 / 5 ppm | Here |
 | TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min. **Decided:** a session keeps its starting time base; unsynced: beacons measured only; synced past the holdover limit: `SYNC_DEGRADED` | Node |
-| TS-4 | `SYNC_BEACON` 16 bytes: `event_counter`, `epoch`, `flags`; protocol version up. **Decided:** `REC_START` / `REC_START_ALL` `start_flags` bit 0 `allow_unsynced` | Node first |
+| TS-4 | `SYNC_BEACON` 20 bytes: `event_counter`, `epoch`, `flags`, `boot_id`; protocol version up. **Decided:** `boot_id`, a new receiver clock ignored while recording; `REC_START` / `REC_START_ALL` `start_flags` bit 0 `allow_unsynced` | Node first |
 | TS-5 | One beacon a second per node, staggered by 250 ms | Here |
 | TS-6 | Measure the end result with the wire (whole-second toggles), plus the delay for B | Both |
 | TS-7 | `--fake-gps` test option in the PC tool, or not | Denis |

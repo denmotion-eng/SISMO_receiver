@@ -20,7 +20,7 @@ SISMO_node):
 - §3: how `t0_us` is computed from the INT1 edge, and what `timebase_from_local()` does.
 - §6 and §10: a session keeps the time base it started on; an unsynced start needs
   `allow_unsynced` (user confirmation); beacons measured only during an unsynced session;
-  `SYNC_DEGRADED` after the holdover limit in a synced session, kept to the end of the session.
+  `SYNC_DEGRADED` after the holdover limit in a synced session, kept to the end of the session; a new receiver clock (new `boot_id` in the beacon) ignored while recording.
 
 Contents:
 1. All the clocks at a glance
@@ -379,6 +379,7 @@ Two crystals, so one more tie:
 | — recording, started unsynced | Stays on local time, `TIME_SYNCED` clear, to the end of the session. Beacons measured (pairs fitted), never applied | |
 | — no beacons | Holdover at the last rate; "locked" clears after 60 s. In a synced session `TIME_SYNCED` stays set; blocks begun after 5 min also get `SYNC_DEGRADED`, and every later block of the session too, even if beacons return | Set after measuring drift |
 | — new `epoch` | Receiver clock stepped: drop the sync, acquire again (only allowed when not recording) | |
+| — new `boot_id` | Receiver rebooted, new clock. Not recording: drop the sync, acquire again. Recording: ignored (beacons measured only), the session stays in holdover on the old clock; acquire after the stop | |
 
 **A session keeps the time base it started on, for every block, until it stops** (decided by
 Denis 2026-12-28; node changes, `timesync.md` sections 5 and 6):
@@ -388,6 +389,7 @@ Denis 2026-12-28; node changes, `timesync.md` sections 5 and 6):
         │
    node locked? ── yes ──► start, every block TIME_SYNCED, tracked by slew
         │                         └─ > 5 min without beacons: later blocks also SYNC_DEGRADED, to the end
+        │                         └─ beacons with a new boot_id (receiver rebooted): ignored
         no
         │
    allow_unsynced set? ── no ──► NOT_SYNCED: the host warns "not locked to the receiver
@@ -572,6 +574,6 @@ did not require it).
 | Grab mode: no `R_SET_TIME` (RP-12) | No beacons. `REC_START` or `REC_START_ALL` with "start now", after the user confirms (`allow_unsynced`) | Each node: µs since its boot, `TIME_SYNCED` clear; exact per node, not comparable between nodes |
 | No GPS: host clock (mode 2, RP-9) | Free-running, beacons sent | Nodes synced to each other as usual; UTC as good as the host clock, session labelled |
 | GPS lost during a drive | Receiver holds (bit 1), beacons go on | Nodes unaffected; UTC curve has a gap, interpolated (§8.2) |
-| Receiver reboots | Beacons stop, then come back with a new clock | Nodes hold over; after the timeout they acquire again (not while recording: a synced session stays on receiver time at the last rate, `TIME_SYNCED` set, `SYNC_DEGRADED` after 5 min) |
+| Receiver reboots | Beacons stop, then come back with a new clock and a new `boot_id` | Not recording: nodes drop the sync and acquire the new clock. Recording: the new clock is ignored; a synced session stays on the old receiver time at the last rate, `TIME_SYNCED` set, `SYNC_DEGRADED` after 5 min, to its end |
 | One node loses its link | That node holds over; reconnects in about 1.5 s (R5) | Its `t0_us` stays on the synced base within the holdover error |
 | Node reboots | Local time restarts at 0; acquires again from beacons | A session started before the lock (with the user's confirmation) stays on local time to its end, `TIME_SYNCED` clear |
