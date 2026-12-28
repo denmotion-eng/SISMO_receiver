@@ -162,8 +162,8 @@ SISMO_node):**
   node converts at its last rate). Blocks begun after the holdover limit (starting value 5 min
   without a beacon) also get the new block flag **`SYNC_DEGRADED`** (log_format.md 3.2, bit 3):
   still receiver time, but its accuracy is no longer guaranteed. A log format change.
-  **Not decided yet (proposal):** once set, `SYNC_DEGRADED` stays set for the rest of the
-  session, even if beacons return, since the node only slews back and the error shrinks slowly.
+  Once set, `SYNC_DEGRADED` stays set for the rest of the session, even if beacons return,
+  since the node only slews back and the error shrinks slowly (decided by Denis 2026-12-28).
 
 ## 6. Beacon (node protocol change, proposal TS-4)
 

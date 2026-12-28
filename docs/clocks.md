@@ -20,7 +20,7 @@ SISMO_node):
 - §3: how `t0_us` is computed from the INT1 edge, and what `timebase_from_local()` does.
 - §6 and §10: a session keeps the time base it started on; an unsynced start needs
   `allow_unsynced` (user confirmation); beacons measured only during an unsynced session;
-  `SYNC_DEGRADED` after the holdover limit in a synced session.
+  `SYNC_DEGRADED` after the holdover limit in a synced session, kept to the end of the session.
 
 Contents:
 1. All the clocks at a glance
@@ -377,7 +377,7 @@ Two crystals, so one more tie:
 | 2 locked | Line fit over the last 16 pairs; locked when residuals < 20 µs RMS and the rate moves < 0.5 ppm over 8 beacons | 16 s window |
 | — recording, started synced | Same fit, corrections slewed only (≤ 20 ppm), never a step, so `t0_us` never jumps | |
 | — recording, started unsynced | Stays on local time, `TIME_SYNCED` clear, to the end of the session. Beacons measured (pairs fitted), never applied | |
-| — no beacons | Holdover at the last rate; "locked" clears after 60 s. In a synced session `TIME_SYNCED` stays set; blocks begun after 5 min also get `SYNC_DEGRADED` | Set after measuring drift |
+| — no beacons | Holdover at the last rate; "locked" clears after 60 s. In a synced session `TIME_SYNCED` stays set; blocks begun after 5 min also get `SYNC_DEGRADED`, and every later block of the session too, even if beacons return | Set after measuring drift |
 | — new `epoch` | Receiver clock stepped: drop the sync, acquire again (only allowed when not recording) | |
 
 **A session keeps the time base it started on, for every block, until it stops** (decided by
@@ -387,7 +387,7 @@ Denis 2026-12-28; node changes, `timesync.md` sections 5 and 6):
  REC_START / REC_START_ALL
         │
    node locked? ── yes ──► start, every block TIME_SYNCED, tracked by slew
-        │                         └─ > 5 min without beacons: later blocks also SYNC_DEGRADED
+        │                         └─ > 5 min without beacons: later blocks also SYNC_DEGRADED, to the end
         no
         │
    allow_unsynced set? ── no ──► NOT_SYNCED: the host warns "not locked to the receiver
