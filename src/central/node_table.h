@@ -150,6 +150,59 @@ bool nt_accept_param_req(uint8_t dl_node, uint8_t node_id);
  */
 void nt_interval_for(uint8_t dl_node, uint16_t *min, uint16_t *max);
 
+/* ---- Recording state and node sync (step R6, relay_protocol.md 7) ------ */
+
+/** sync_state not read yet (R_GET_STATUS, R_NODE_STATE). */
+#define NT_SYNC_UNKNOWN     (0xFFU)
+
+/** GET_TIME response payload length (node protocol 1). */
+#define NT_GET_TIME_LEN     (17U)
+
+/** Nodes kept in the recording table: the node list's size. */
+#define NT_REC_MAX          (NT_LIST_MAX)
+
+/**
+ * Which nodes record, by node_id. A node that disconnects keeps its entry:
+ * it most likely records on to flash, and counts as recording until it
+ * reconnects and says otherwise. Only recording nodes take an entry.
+ */
+typedef struct
+{
+    uint8_t id[NT_REC_MAX];   /**< 0: free */
+} nt_rec_t;
+
+void nt_rec_init(nt_rec_t *r);
+
+/**
+ * A node said whether it records.
+ * @return true if "any node records" changed with it. A recording node
+ *         that finds no free entry is not kept (more than NT_REC_MAX).
+ */
+bool nt_rec_set(nt_rec_t *r, uint8_t node_id, bool recording);
+
+/** True if any node records (clock hold reason bit 0). */
+bool nt_rec_any(const nt_rec_t *r);
+
+/**
+ * The recording state a node response tells, if it tells one: REC_STATUS
+ * (state 1 recording or 2 waiting for start_at_us), REC_START and
+ * REC_START_ALL (OK, or RECORDING: already recording), REC_STOP (OK, or
+ * NOT_RECORDING).
+ * @param payload  The response payload (after status).
+ * @return true and *recording set; false if this response says nothing.
+ */
+bool nt_rec_from_response(uint8_t id, uint8_t status, const uint8_t *payload,
+                          uint16_t len, bool *recording);
+
+/**
+ * GET_TIME response payload: i64 now_us, u8 sync_state, i32
+ * last_correction_us, u32 ms_since_sync (node protocol.md 5.5); longer is
+ * accepted (later fields).
+ * @return true and the fields set; false if shorter than 17 bytes.
+ */
+bool nt_parse_get_time(const uint8_t *payload, uint16_t len, int64_t *now_us,
+                       uint8_t *sync_state);
+
 #ifdef __cplusplus
 }
 #endif

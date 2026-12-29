@@ -256,6 +256,44 @@ ZTEST(rclock_model, test_host_clock_free_running)
                   RC_E_PARAM, "unknown mode");
 }
 
+/* relay_protocol.md 5: before any node follows the clock, a node recording
+ * (grab mode, started unsynced) does not stop the setting. */
+ZTEST(rclock_model, test_set_while_recording_before_beacons)
+{
+    static rc_clock_t c;
+    rc_set_rsp_t      rsp;
+    int64_t           t = 1000000LL;
+    uint32_t          i;
+
+    rc_init(&c);
+    rc_set_recording(&c, t, true);
+    zassert_equal(rc_set_time(&c, t, SIM_UTC0, RC_MODE_HOST, NULL, &rsp),
+                  RC_OK, "mode 2 while not set");
+    zassert_equal(rc_set_time(&c, t, SIM_UTC0, RC_MODE_HOST, NULL, &rsp),
+                  RC_E_RECORDING, "mode 2 again: set, refused");
+    zassert_equal(rc_set_time(&c, t, SIM_UTC0, RC_MODE_STEP_GPS, &s_good,
+                              &rsp), RC_E_RECORDING,
+                  "mode 0 with beacons running (host clock)");
+
+    rc_init(&c);
+    rc_set_recording(&c, t, true);
+    for (i = 0U; i <= RC_GOOD_RUN_M; i++)
+    {
+        t += 1000000LL;
+        (void)rc_set_time(&c, t, SIM_UTC0 + t, RC_MODE_GPS_SAMPLE, &s_good,
+                          &rsp);
+    }
+    t += 1000000LL;
+    zassert_equal(rc_set_time(&c, t, SIM_UTC0 + t, RC_MODE_STEP_GPS,
+                              &s_good, &rsp), RC_OK,
+                  "mode 0 before beacons start");
+    zassert_false(rc_beacons_on(&c), "beacons wait for the lock");
+    t += 1000000LL;
+    zassert_equal(rc_set_time(&c, t, SIM_UTC0 + t, RC_MODE_STEP_GPS,
+                              &s_good, &rsp), RC_OK,
+                  "mode 0 again while locking: still no beacons, allowed");
+}
+
 /* ---- Loop with simulated GPS ------------------------------------------- */
 
 ZTEST_SUITE(rclock_loop, NULL, NULL, NULL, NULL, NULL);
@@ -463,6 +501,34 @@ ZTEST(rclock_loop, test_gps_jump_relocks)
     zassert_false(rc_beacons_on(&s.c), "step: no beacons until locked");
     zassert_true(sim_until_locked(&s, 600) >= 0, "locked again");
     zassert_true(rc_beacons_on(&s.c), "beacons back at the lock");
+}
+
+/* A node records (started unsynced) before the clock locks: the step and
+ * the lock go on, and at the lock the clock holds at once (bit 0 kept). */
+ZTEST(rclock_loop, test_locks_into_hold_while_recording)
+{
+    static sim_t s;
+    rc_info_t    info;
+    int32_t      i;
+
+    sim_init(&s);
+    rc_set_recording(&s.c, sim_ctrl(s.T), true);
+    for (i = 0; i < (int32_t)RC_GOOD_RUN_M; i++)
+    {
+        (void)sim_step(&s, RC_MODE_GPS_SAMPLE, NULL);
+    }
+    zassert_equal(sim_step(&s, RC_MODE_STEP_GPS, NULL), RC_OK,
+                  "step before beacons, a node recording");
+    rc_get_info(&s.c, sim_ctrl(s.T), &info);
+    zassert_equal(info.hold_flags, RC_HOLD_RECORDING, "bit 0 kept");
+    for (i = 0; (i < 600) && (sim_state(&s) == RC_ST_LOCKING); i++)
+    {
+        (void)sim_step(&s, RC_MODE_GPS_SAMPLE, NULL);
+    }
+    zassert_equal(sim_state(&s), RC_ST_HOLDING, "locks straight into hold");
+    zassert_true(rc_beacons_on(&s.c), "beacons on");
+    rc_set_recording(&s.c, sim_ctrl(s.T), false);
+    zassert_equal(sim_state(&s), RC_ST_LOCKED, "recording ends: locked");
 }
 
 ZTEST(rclock_loop, test_out_of_tolerance_while_recording)

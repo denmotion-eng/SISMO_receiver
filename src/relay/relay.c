@@ -232,6 +232,7 @@ static uint16_t prv_build_status(uint8_t *out, size_t cap)
         n->interval_1250us = li[i].interval_1250us;
         n->phy             = li[i].phy;
         n->att_mtu         = li[i].att_mtu;
+        n->sync_state      = li[i].sync_state;
         c = prv_ctr(li[i].node_id);
         if (c != NULL)
         {
@@ -748,7 +749,7 @@ static void prv_node_frame(uint8_t node_id, central_ch_t ch,
 }
 
 static void prv_node_link(uint8_t node_id, uint8_t slot, bool ready,
-                          uint8_t reason, uint8_t wheel)
+                          uint8_t reason, uint8_t wheel, uint8_t sync_state)
 {
     relay_track_entry_t lost;
     uint8_t             pl[RELAY_NODE_STATE_LEN];
@@ -769,7 +770,8 @@ static void prv_node_link(uint8_t node_id, uint8_t slot, bool ready,
     (void)k_mutex_lock(&s_bt_out_mtx, K_FOREVER);
     plen = relay_pack_node_state(node_id, slot,
                                  ready ? CENTRAL_LS_READY : 0U,
-                                 ready ? 0U : reason, wheel, pl);
+                                 ready ? 0U : reason, wheel, sync_state,
+                                 pl);
     prv_answer(&s_bt_out, RELAY_ADDR_RECEIVER, RELAY_EVT_R_NODE_STATE, seq,
                (uint8_t)PROTO_ST_OK, pl, plen);
     /* Every host request still in flight to that node: NODE_LOST now,

@@ -50,7 +50,9 @@ extern "C" {
 #define RELAY_EVT_R_NODE_STATE  (0xF0U)
 #define RELAY_EVT_R_SCAN_RESULT (0xF1U)
 
-#define RELAY_PROTOCOL_VERSION  (1U)
+/* 2 from R6: R_SET_TIME with GPS quality, R_GET_TIME, sync_state in
+ * R_GET_STATUS and R_NODE_STATE (6 bytes). */
+#define RELAY_PROTOCOL_VERSION  (2U)
 
 /* ---- Sizes (section 2.2) ----------------------------------------------- */
 
@@ -232,6 +234,7 @@ typedef struct
     uint16_t att_mtu;
     uint32_t events_forwarded;
     uint32_t events_dropped;
+    uint8_t  sync_state;      /**< Node GET_TIME; 0xFF not known (R6) */
 } relay_node_entry_t;
 
 typedef struct
@@ -259,12 +262,13 @@ typedef struct
 uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
                            size_t cap);
 
-#define RELAY_NODE_STATE_LEN    (5U)
+#define RELAY_NODE_STATE_LEN    (6U)
 
-/** R_NODE_STATE payload (5 bytes). */
+/** R_NODE_STATE payload (6 bytes; sync_state from R6). */
 uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
                                uint8_t link_state, uint8_t reason,
-                               uint8_t wheel, uint8_t *out);
+                               uint8_t wheel, uint8_t sync_state,
+                               uint8_t *out);
 
 /** R_SCAN_RESULT payload: addr 6, type, rssi, node_id, flags, name 16. */
 #define RELAY_SCAN_RESULT_LEN   (26U)

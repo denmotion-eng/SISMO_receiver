@@ -3,8 +3,9 @@
  * @brief   The receiver clock in the firmware (step R6). See timesync.h.
  *
  * The clock (rclock.c) is called from the relay thread (R_SET_TIME,
- * R_GET_TIME, R_GET_STATUS) and from the system work queue (the tick), so
- * a mutex guards it. Every change of clock_state, time_source or
+ * R_GET_TIME, R_GET_STATUS), the system work queue (the tick) and the
+ * Bluetooth threads (recording state, from the central), so a mutex guards
+ * it. Every change of clock_state, time_source or
  * hold_flags is logged, for the bench.
  *
  * Style: BARR-C naming, MISRA-inspired subset.
@@ -92,6 +93,17 @@ rc_result_t ts_set_time(int64_t t_arr_us, int64_t utc_us, uint8_t mode,
     prv_log_change(t_arr_us);
     (void)k_mutex_unlock(&s_mtx);
     return r;
+}
+
+void ts_set_recording(bool recording)
+{
+    int64_t t = ts_local_us();
+
+    LOG_INF("clock: %s", recording ? "a node records" : "no node records");
+    (void)k_mutex_lock(&s_mtx, K_FOREVER);
+    rc_set_recording(&s_clk, t, recording);
+    prv_log_change(t);
+    (void)k_mutex_unlock(&s_mtx);
 }
 
 void ts_get_info(rc_info_t *out)

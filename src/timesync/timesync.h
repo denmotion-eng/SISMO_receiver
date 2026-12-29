@@ -30,6 +30,10 @@ int64_t ts_local_us(void);
 rc_result_t ts_set_time(int64_t t_arr_us, int64_t utc_us, uint8_t mode,
                         const rc_gps_q_t *q, rc_set_rsp_t *rsp);
 
+/** Any node records, or none any more (hold reason bit 0). From the
+ *  central, on each change. Not from an ISR. */
+void ts_set_recording(bool recording);
+
 /** R_GET_TIME fields now. */
 void ts_get_info(rc_info_t *out);
 

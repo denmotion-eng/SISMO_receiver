@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "node_table.h"
+#include "proto_defs.h"
 
 #define NT_ID_MIN   (1U)
 #define NT_ID_MAX   (254U)
@@ -297,4 +298,133 @@ void nt_interval_for(uint8_t dl_node, uint16_t *min, uint16_t *max)
         *min = NT_ITV_IDLE_MIN;
         *max = NT_ITV_IDLE_MAX;
     }
+}
+
+/* ---- Recording state and node sync (step R6) --------------------------- */
+
+void nt_rec_init(nt_rec_t *r)
+{
+    if (r != NULL)
+    {
+        (void)memset(r, 0, sizeof(*r));
+    }
+}
+
+bool nt_rec_any(const nt_rec_t *r)
+{
+    bool     any = false;
+    uint32_t i;
+
+    for (i = 0U; (r != NULL) && (i < NT_REC_MAX) && !any; i++)
+    {
+        any = (r->id[i] != 0U);
+    }
+    return any;
+}
+
+bool nt_rec_set(nt_rec_t *r, uint8_t node_id, bool recording)
+{
+    bool     before;
+    int32_t  have = -1;
+    int32_t  free_i = -1;
+    uint32_t i;
+
+    if ((r == NULL) || (node_id == 0U))
+    {
+        return false;
+    }
+    before = nt_rec_any(r);
+    for (i = 0U; i < NT_REC_MAX; i++)
+    {
+        if (r->id[i] == node_id)
+        {
+            have = (int32_t)i;
+        }
+        else if ((r->id[i] == 0U) && (free_i < 0))
+        {
+            free_i = (int32_t)i;
+        }
+        else
+        {
+            /* another node */
+        }
+    }
+    if (!recording && (have >= 0))
+    {
+        r->id[have] = 0U;
+    }
+    else if (recording && (have < 0) && (free_i >= 0))
+    {
+        r->id[free_i] = node_id;
+    }
+    else
+    {
+        /* no change, or no room */
+    }
+    return before != nt_rec_any(r);
+}
+
+bool nt_rec_from_response(uint8_t id, uint8_t status, const uint8_t *payload,
+                          uint16_t len, bool *recording)
+{
+    bool told = false;
+
+    if (recording == NULL)
+    {
+        return false;
+    }
+    if (id == (uint8_t)PROTO_CMD_REC_STATUS)
+    {
+        if ((status == (uint8_t)PROTO_ST_OK) && (payload != NULL) &&
+            (len >= 1U))
+        {
+            /* 1 recording, 2 waiting for start_at_us (relay_protocol 7) */
+            *recording = (payload[0] == 1U) || (payload[0] == 2U);
+            told = true;
+        }
+    }
+    else if ((id == (uint8_t)PROTO_CMD_REC_START) ||
+             (id == (uint8_t)PROTO_CMD_REC_START_ALL))
+    {
+        if ((status == (uint8_t)PROTO_ST_OK) ||
+            (status == (uint8_t)PROTO_ST_RECORDING))
+        {
+            *recording = true;
+            told = true;
+        }
+    }
+    else if (id == (uint8_t)PROTO_CMD_REC_STOP)
+    {
+        if ((status == (uint8_t)PROTO_ST_OK) ||
+            (status == (uint8_t)PROTO_ST_NOT_RECORDING))
+        {
+            *recording = false;
+            told = true;
+        }
+    }
+    else
+    {
+        /* says nothing about recording */
+    }
+    return told;
+}
+
+bool nt_parse_get_time(const uint8_t *payload, uint16_t len, int64_t *now_us,
+                       uint8_t *sync_state)
+{
+    uint64_t v = 0U;
+    uint32_t i;
+
+    if ((payload == NULL) || (now_us == NULL) || (sync_state == NULL) ||
+        (len < NT_GET_TIME_LEN))
+    {
+        return false;
+    }
+    for (i = 0U; i < 8U; i++)
+    {
+        v |= ((uint64_t)payload[i]) << (8U * i);
+    }
+    *now_us     = (int64_t)v;
+    *sync_state = payload[8];
+    return true;
 }

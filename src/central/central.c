@@ -11,7 +11,12 @@
  *      asks for it; the receiver asks only if the ready link is not on it)
  *   -> discover the SISMO service (NCS GATT discovery manager)
  *   -> subscribe to Response, Preview and Bulk -> ready
- *   -> GET_VERSION, GET_IDENTITY (wheel) -> announced to the relay.
+ *   -> GET_VERSION, GET_IDENTITY (wheel), REC_STATUS, GET_TIME
+ *      (sync_state) -> announced to the relay
+ *   -> polls for as long as the link lasts (step R6): REC_STATUS and
+ *      GET_TIME in turn, one a second. Whether a node records (these and
+ *      the host's REC_* answers) sets the clock's hold (relay_protocol.md
+ *      7); a change of sync_state is announced again (RP-14).
  * Links are set up one at a time: the discovery manager has one instance,
  * and scanning stops while a connection is created. A link loss frees its
  * slot; scanning resumes, so the node is reconnected on its own.
@@ -65,6 +70,7 @@
 #include "proto_defs.h"
 #include "proto_frame.h"
 #include "relay_core.h"
+#include "timesync.h"
 
 LOG_MODULE_REGISTER(central, LOG_LEVEL_INF);
 
@@ -81,6 +87,13 @@ LOG_MODULE_REGISTER(central, LOG_LEVEL_INF);
 /* Request retry rule (protocol.md 2): 1 s timeout, 3 tries. */
 #define CENTRAL_REQ_TIMEOUT_MS  (1000)
 #define CENTRAL_REQ_TRIES       (3U)
+
+/* Polls (step R6): one request a second per node, REC_STATUS and GET_TIME
+ * in turn, so each every 2 s (RP-14 starting value); the first poll of a
+ * slot is offset by a quarter of that, so the four links never poll in the
+ * same second's slice. */
+#define CENTRAL_POLL_MS         (1000)
+#define CENTRAL_POLL_STAGGER_MS (250)
 
 /* Largest request frame the node takes on Command. */
 #define CENTRAL_REQ_MAX         (64U)
@@ -137,6 +150,8 @@ typedef struct
     bool                            own_pending;
     uint8_t                         own_seq;
     uint8_t                         own_tries;
+    bool                            polling;     /* announced: polls run */
+    uint8_t                         sync_state;  /* GET_TIME, NT_SYNC_UNKNOWN */
     struct k_work_delayable         own_work;
     central_stats_t                 stats;
 } central_link_t;
@@ -171,11 +186,17 @@ static const char *const s_ch_name[CENTRAL_CH_COUNT] = {
 };
 
 /* Requests the receiver makes itself once a link is ready (read-only,
- * relay_protocol.md 4.1). */
+ * relay_protocol.md 4.1): each once in order, then the link is announced
+ * with its sync_state, then the last two in turn for as long as the link
+ * lasts (the polls, section 7 and RP-14). */
 static const uint8_t s_own_ids[] = {
-    (uint8_t)PROTO_CMD_GET_VERSION, (uint8_t)PROTO_CMD_GET_IDENTITY
+    (uint8_t)PROTO_CMD_GET_VERSION, (uint8_t)PROTO_CMD_GET_IDENTITY,
+    (uint8_t)PROTO_CMD_REC_STATUS,  (uint8_t)PROTO_CMD_GET_TIME
 };
 #define CENTRAL_OWN_COUNT   (ARRAY_SIZE(s_own_ids))
+#define CENTRAL_POLL_FIRST  (2U)
+BUILD_ASSERT((CENTRAL_OWN_COUNT - CENTRAL_POLL_FIRST) == 2U,
+             "the polls alternate two requests");
 
 static const struct bt_le_scan_param s_scan_fast = {
     .type     = BT_LE_SCAN_TYPE_PASSIVE,
@@ -196,6 +217,7 @@ static struct k_spinlock       s_lock;
 static central_link_t          s_links[NT_SLOTS];
 static nt_list_t               s_list;        /* under s_lock */
 static nt_dups_t               s_dups;        /* under s_lock */
+static nt_rec_t                s_rec;         /* under s_lock */
 static uint32_t                s_connects;    /* under s_lock */
 
 /* Scan control: system workqueue, and device_found (BT RX thread). */
@@ -785,33 +807,67 @@ static void prv_check_wheel(const central_link_t *l)
 
 static void prv_announce(central_link_t *l)
 {
-    LOG_INF("node %u ready in slot %u, wheel %u",
+    LOG_INF("node %u ready in slot %u, wheel %u, sync_state %u",
             (unsigned int)l->node_id, (unsigned int)l->slot,
-            (unsigned int)l->wheel);
+            (unsigned int)l->wheel, (unsigned int)l->sync_state);
     prv_check_wheel(l);
     if ((s_cb != NULL) && (s_cb->link != NULL))
     {
-        s_cb->link(l->node_id, l->slot, true, 0U, l->wheel);
+        s_cb->link(l->node_id, l->slot, true, 0U, l->wheel, l->sync_state);
     }
 }
 
-/* Next own request, or announce the link once they are all done. */
+/*
+ * Next own request. Set-up: the next in order, then announce the link and
+ * start the polls. Polls: the other of the two, CENTRAL_POLL_MS later.
+ */
 static void prv_own_next(central_link_t *l)
 {
     k_spinlock_key_t key = k_spin_lock(&s_lock);
-    bool             more;
+    bool             announce = false;
+    int32_t          delay_ms = 0;
 
     l->own_pending = false;
-    l->own_step++;
-    more = (l->own_step < CENTRAL_OWN_COUNT);
-    k_spin_unlock(&s_lock, key);
-    if (more)
+    if (l->polling)
     {
-        (void)k_work_reschedule(&l->own_work, K_NO_WAIT);
+        l->own_step = (l->own_step == CENTRAL_POLL_FIRST) ?
+                      (uint8_t)(CENTRAL_POLL_FIRST + 1U) :
+                      (uint8_t)CENTRAL_POLL_FIRST;
+        delay_ms = CENTRAL_POLL_MS;
     }
     else
     {
+        l->own_step++;
+        if (l->own_step >= CENTRAL_OWN_COUNT)
+        {
+            announce    = true;
+            l->polling  = true;
+            l->own_step = (uint8_t)CENTRAL_POLL_FIRST;
+            delay_ms    = CENTRAL_POLL_MS +
+                          ((int32_t)l->slot * CENTRAL_POLL_STAGGER_MS);
+        }
+    }
+    k_spin_unlock(&s_lock, key);
+    if (announce)
+    {
         prv_announce(l);
+    }
+    (void)k_work_reschedule(&l->own_work, K_MSEC(delay_ms));
+}
+
+/* A node said whether it records: tell the clock if "any" changed. */
+static void prv_rec_seen(const central_link_t *l, bool recording)
+{
+    k_spinlock_key_t key = k_spin_lock(&s_lock);
+    bool             changed = nt_rec_set(&s_rec, l->node_id, recording);
+    bool             any     = nt_rec_any(&s_rec);
+
+    k_spin_unlock(&s_lock, key);
+    if (changed)
+    {
+        LOG_INF("node %u %s recording", (unsigned int)l->node_id,
+                recording ? "is" : "is not");
+        ts_set_recording(any);
     }
 }
 
@@ -897,12 +953,58 @@ static void prv_own_work(struct k_work *work)
     (void)k_work_reschedule(&l->own_work, K_MSEC(CENTRAL_REQ_TIMEOUT_MS));
 }
 
+/* GET_TIME answer: keep sync_state; once announced, a change is announced
+ * again (R_NODE_STATE, RP-14). */
+static void prv_own_time(central_link_t *l, const proto_frame_t *f)
+{
+    int64_t          node_us = 0;
+    uint8_t          ss      = NT_SYNC_UNKNOWN;
+    uint8_t          was;
+    bool             tell;
+    k_spinlock_key_t key;
+
+    if (!nt_parse_get_time(f->payload, f->payload_len, &node_us, &ss))
+    {
+        LOG_WRN("node %u: GET_TIME payload %u bytes",
+                (unsigned int)l->node_id, (unsigned int)f->payload_len);
+        return;
+    }
+    key           = k_spin_lock(&s_lock);
+    was           = l->sync_state;
+    l->sync_state = ss;
+    tell          = l->polling && (was != ss);
+    k_spin_unlock(&s_lock, key);
+    LOG_DBG("node %u: time %lld us, sync_state %u", (unsigned int)l->node_id,
+            (long long)node_us, (unsigned int)ss);
+    if (tell)
+    {
+        LOG_INF("node %u: sync_state %u -> %u", (unsigned int)l->node_id,
+                (unsigned int)was, (unsigned int)ss);
+        if ((s_cb != NULL) && (s_cb->link != NULL))
+        {
+            s_cb->link(l->node_id, l->slot, true, 0U, l->wheel, ss);
+        }
+    }
+}
+
 static void prv_own_answer(central_link_t *l, const proto_frame_t *f)
 {
     node_version_t   ver;
     k_spinlock_key_t key;
+    bool             rec;
 
-    if (f->status != (uint8_t)PROTO_ST_OK)
+    if ((f->id == (uint8_t)PROTO_CMD_REC_STATUS) &&
+        nt_rec_from_response(f->id, f->status, f->payload, f->payload_len,
+                             &rec))
+    {
+        prv_rec_seen(l, rec);
+    }
+    else if ((f->id == (uint8_t)PROTO_CMD_GET_TIME) &&
+             (f->status == (uint8_t)PROTO_ST_OK))
+    {
+        prv_own_time(l, f);
+    }
+    else if (f->status != (uint8_t)PROTO_ST_OK)
     {
         LOG_WRN("node %u: request 0x%02x status 0x%02x",
                 (unsigned int)l->node_id, (unsigned int)f->id,
@@ -925,6 +1027,12 @@ static void prv_own_answer(central_link_t *l, const proto_frame_t *f)
                     (unsigned int)ver.protocol_version,
                     (unsigned int)ver.max_frame_len);
         }
+    }
+    else if (f->id != (uint8_t)PROTO_CMD_GET_IDENTITY)
+    {
+        LOG_WRN("node %u: answer 0x%02x OK but not understood (%u bytes)",
+                (unsigned int)l->node_id, (unsigned int)f->id,
+                (unsigned int)f->payload_len);
     }
     else if (f->payload_len == CENTRAL_IDENTITY_LEN)
     {
@@ -974,6 +1082,15 @@ static void prv_on_response(central_link_t *l, const uint8_t *data,
 
     if (!mine)
     {
+        bool rec;
+
+        /* A host REC_* answer also tells whether the node records
+         * (relay_protocol.md 7): seen at once, before the next poll. */
+        if (nt_rec_from_response(f.id, f.status, f.payload, f.payload_len,
+                                 &rec))
+        {
+            prv_rec_seen(l, rec);
+        }
         /* A host request's answer: to the relay, unchanged. */
         if ((s_cb != NULL) && (s_cb->frame != NULL))
         {
@@ -1104,6 +1221,8 @@ static void prv_subscribed(struct bt_conn *conn, uint8_t err,
         l->stats.ready = true;
         l->own_step    = 0U;
         l->own_pending = false;
+        l->polling     = false;
+        l->sync_state  = NT_SYNC_UNKNOWN;
         k_spin_unlock(&s_lock, key);
         prv_log_link(l, conn);
         prv_ensure_2m(l, conn);
@@ -1323,12 +1442,15 @@ static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
     l->conn        = NULL;
     l->state       = LINK_IDLE;
     l->own_pending = false;
+    l->polling     = false;
+    l->sync_state  = NT_SYNC_UNKNOWN;
     l->stats.ready = false;
     l->subscribed  = 0U;
     k_spin_unlock(&s_lock, key);
     if (was_ready && (s_cb != NULL) && (s_cb->link != NULL))
     {
-        s_cb->link(l->node_id, l->slot, false, reason, l->wheel);
+        s_cb->link(l->node_id, l->slot, false, reason, l->wheel,
+                   NT_SYNC_UNKNOWN);
     }
     bt_conn_unref(conn);   /* scanning resumes when it is recycled */
 }
@@ -1407,8 +1529,10 @@ int32_t central_init(const central_cb_t *cb)
     {
         s_links[i].slot = (uint8_t)i;
         k_work_init_delayable(&s_links[i].own_work, prv_own_work);
+        s_links[i].sync_state = NT_SYNC_UNKNOWN;
     }
     nt_dups_init(&s_dups);
+    nt_rec_init(&s_rec);
     nt_seen_reset(&s_rscan_seen);
     nt_seen_reset(&s_warned);
     k_work_init_delayable(&s_scan_work, prv_scan_work);
@@ -1527,6 +1651,7 @@ size_t central_links(central_link_info_t *out, size_t cap)
         o->slot         = l->slot;
         o->node_id      = l->node_id;
         o->wheel        = l->wheel;
+        o->sync_state   = l->sync_state;
         o->rssi_dbm     = l->rssi;
         (void)memcpy(o->bt_addr, l->addr.a.val, sizeof(o->bt_addr));
         o->bt_addr_type = (l->addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U;

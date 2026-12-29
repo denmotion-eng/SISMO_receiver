@@ -3,7 +3,8 @@
  * @brief   BLE central of the SISMO nodes: scan, connect, set up the link,
  *          discover the SISMO service and subscribe (step R3), frames to
  *          and from the relay (R4), up to 4 nodes, node list, R_SCAN and
- *          the interval policy (R5).
+ *          the interval policy (R5), the polls of REC_STATUS and GET_TIME
+ *          (R6).
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -52,10 +53,12 @@ typedef struct
     /** A node frame (not one of the receiver's own responses). */
     void (*frame)(uint8_t node_id, central_ch_t ch, const uint8_t *data,
                   uint16_t len);
-    /** A link finished setting up (ready true; wheel from GET_IDENTITY),
-     *  or a ready link ended (HCI reason). */
+    /** A link finished setting up (ready true; wheel from GET_IDENTITY,
+     *  sync_state from GET_TIME), a ready link's sync_state changed
+     *  (ready true again, step R6), or a ready link ended (HCI reason;
+     *  sync_state NT_SYNC_UNKNOWN). */
     void (*link)(uint8_t node_id, uint8_t slot, bool ready, uint8_t reason,
-                 uint8_t wheel);
+                 uint8_t wheel, uint8_t sync_state);
     /** True if the host has (id, seq) in flight to that node. */
     bool (*seq_busy)(uint8_t node_id, uint8_t id, uint8_t seq);
     /** R_SCAN: a SISMO advertiser, once per scan. */
@@ -90,6 +93,8 @@ typedef struct
     uint16_t interval_1250us;
     uint8_t  phy;              /**< TX low nibble, RX high nibble        */
     uint16_t att_mtu;
+    uint8_t  sync_state;       /**< Node GET_TIME, NT_SYNC_UNKNOWN until
+                                    read (polled every 2 s, step R6)     */
 } central_link_info_t;
 
 /**

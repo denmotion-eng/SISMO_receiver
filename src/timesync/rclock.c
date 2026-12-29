@@ -189,6 +189,8 @@ static void prv_acquire_fit(rc_clock_t *c, int64_t t_now)
     prv_start_lock(c, t_now);
 }
 
+static void prv_update_hold(rc_clock_t *c, int64_t t);
+
 /* PI update from one envelope point (offset e, taken at controller time
  * t), in lock or track. The new rate applies from now (t_now): re-basing
  * at t, in the past, would rewrite the clock since then and jump. */
@@ -241,6 +243,8 @@ static void prv_loop_point(rc_clock_t *c, int64_t t_now, int64_t t,
         {
             c->state   = RC_ST_LOCKED;
             c->beacons = true;
+            /* A node already recording: hold at once (bit 0). */
+            prv_update_hold(c, t_now);
         }
     }
 }
@@ -540,7 +544,11 @@ rc_result_t rc_set_time(rc_clock_t *c, int64_t t_arr_us, int64_t utc_us,
         prv_gps_sample(c, t_arr_us, off, g, rsp);
         return RC_OK;
     }
-    if (rec)
+    /* While a node records (relay_protocol.md 5, R_SET_TIME): mode 0 only
+     * before beacons start, mode 2 only while not set. Until then no node
+     * follows the receiver's clock, so a step disturbs nothing. */
+    if (rec && (((mode == RC_MODE_STEP_GPS) && c->beacons) ||
+                ((mode == RC_MODE_HOST) && c->set)))
     {
         return RC_E_RECORDING;
     }
@@ -558,7 +566,8 @@ rc_result_t rc_set_time(rc_clock_t *c, int64_t t_arr_us, int64_t utc_us,
     c->set = true;
     prv_step(c, t_arr_us, utc_us);
     prv_filters_reset(c);
-    c->hold       = 0U;
+    /* A node still recording keeps bit 0: once locked, the clock holds. */
+    c->hold      &= RC_HOLD_RECORDING;
     c->max_offset = 0;
     if (mode == RC_MODE_STEP_GPS)
     {

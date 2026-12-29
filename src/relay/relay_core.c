@@ -428,7 +428,7 @@ uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
         le_put_u16(&out[o + 15U], n->att_mtu);
         le_put_u32(&out[o + 17U], n->events_forwarded);
         le_put_u32(&out[o + 21U], n->events_dropped);
-        out[o + 25U] = 0U;
+        out[o + 25U] = n->sync_state;
         o += RELAY_NODE_ENTRY_LEN;
     }
     out[o] = st->dup_count;
@@ -445,7 +445,8 @@ uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
 
 uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
                                uint8_t link_state, uint8_t reason,
-                               uint8_t wheel, uint8_t *out)
+                               uint8_t wheel, uint8_t sync_state,
+                               uint8_t *out)
 {
     if (out == NULL)
     {
@@ -456,6 +457,7 @@ uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
     out[2] = link_state;
     out[3] = reason;
     out[4] = wheel;
+    out[5] = sync_state;
     return (uint16_t)RELAY_NODE_STATE_LEN;
 }
 

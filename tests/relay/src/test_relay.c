@@ -393,6 +393,7 @@ ZTEST(payloads, test_status)
     st.node[0].bt_addr_type    = 1U;
     st.node[0].rssi_dbm        = -40;
     st.node[0].interval_1250us = 24U;
+    st.node[0].sync_state      = 2U;
     st.node[0].phy             = 0x22U;
     st.node[0].att_mtu         = 498U;
     st.node[0].events_forwarded = 0x01020304UL;
@@ -418,7 +419,7 @@ ZTEST(payloads, test_status)
     zassert_equal(n[17], 0x04U, "forwarded lsb");
     zassert_equal(n[20], 0x01U, "forwarded msb");
     zassert_equal(n[21], 7U, "dropped");
-    zassert_equal(n[25], 0U, "reserved");
+    zassert_equal(n[25], 2U, "sync_state");
     zassert_equal(out[29], 1U, "dup_count");
     zassert_equal(out[30], 1U, "dup node_id");
     zassert_equal(out[31], 0xAAU, "dup addr");
@@ -437,11 +438,12 @@ ZTEST(payloads, test_node_state)
 {
     uint8_t out[RELAY_NODE_STATE_LEN];
 
-    zassert_equal(relay_pack_node_state(3U, 0U, 0U, 0x08U, 2U, out), 5U,
-                  "length");
+    zassert_equal(relay_pack_node_state(3U, 0U, 0U, 0x08U, 2U, 0xFFU, out),
+                  6U, "length");
     zassert_equal(out[0], 3U, "node");
     zassert_equal(out[3], 0x08U, "reason");
     zassert_equal(out[4], 2U, "wheel");
+    zassert_equal(out[5], 0xFFU, "sync_state not known");
 }
 
 /* ---- R5 additions ------------------------------------------------------ */

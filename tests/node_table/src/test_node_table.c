@@ -11,6 +11,7 @@
 #include <zephyr/ztest.h>
 
 #include "node_table.h"
+#include "proto_defs.h"
 
 static const uint8_t s_a1[6] = { 1, 2, 3, 4, 5, 6 };
 static const uint8_t s_a2[6] = { 9, 9, 9, 9, 9, 9 };
@@ -212,4 +213,101 @@ ZTEST(wheel, test_clash)
     zassert_equal(nt_wheel_clash(n, 3U, 4U, 5U), 0U, "out of range");
     zassert_equal(nt_wheel_clash(n, 0U, 4U, 1U), 0U, "no others");
     zassert_equal(nt_wheel_clash(NULL, 3U, 4U, 1U), 0U, "NULL");
+}
+
+/* ---- Recording state and node sync (step R6) --------------------------- */
+
+ZTEST_SUITE(recording, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST(recording, test_any_and_changes)
+{
+    nt_rec_t r;
+
+    nt_rec_init(&r);
+    zassert_false(nt_rec_any(&r), "none at start");
+    zassert_true(nt_rec_set(&r, 1U, true), "first recording: changed");
+    zassert_false(nt_rec_set(&r, 1U, true), "again: no change");
+    zassert_false(nt_rec_set(&r, 2U, true), "second: still any");
+    zassert_false(nt_rec_set(&r, 1U, false), "one stops: still any");
+    zassert_true(nt_rec_any(&r), "node 2 records");
+    zassert_true(nt_rec_set(&r, 2U, false), "last stops: changed");
+    zassert_false(nt_rec_any(&r), "none");
+    zassert_false(nt_rec_set(&r, 3U, false), "idle node: no change");
+    zassert_false(nt_rec_set(&r, 0U, true), "node_id 0 ignored");
+    zassert_false(nt_rec_any(&r), "still none");
+}
+
+ZTEST(recording, test_full_table)
+{
+    nt_rec_t r;
+    uint8_t  i;
+
+    nt_rec_init(&r);
+    for (i = 1U; i <= NT_REC_MAX; i++)
+    {
+        (void)nt_rec_set(&r, i, true);
+    }
+    (void)nt_rec_set(&r, 200U, true);   /* no room: not kept */
+    for (i = 1U; i <= NT_REC_MAX; i++)
+    {
+        (void)nt_rec_set(&r, i, false);
+    }
+    zassert_false(nt_rec_any(&r), "the 9th never took an entry");
+}
+
+ZTEST(recording, test_from_response)
+{
+    static const uint8_t st_idle[] = { 0U, 0, 0, 0, 0 };
+    static const uint8_t st_rec[]  = { 1U };
+    static const uint8_t st_wait[] = { 2U };
+    static const uint8_t st_dl[]   = { 3U };
+    bool rec = false;
+
+    zassert_true(nt_rec_from_response(PROTO_CMD_REC_STATUS, PROTO_ST_OK,
+                                      st_rec, 1U, &rec) && rec, "1 records");
+    zassert_true(nt_rec_from_response(PROTO_CMD_REC_STATUS, PROTO_ST_OK,
+                                      st_wait, 1U, &rec) && rec, "2 waits");
+    zassert_true(nt_rec_from_response(PROTO_CMD_REC_STATUS, PROTO_ST_OK,
+                                      st_idle, 5U, &rec) && !rec, "0 idle");
+    zassert_true(nt_rec_from_response(PROTO_CMD_REC_STATUS, PROTO_ST_OK,
+                                      st_dl, 1U, &rec) && !rec,
+                 "3 downloading is not recording");
+    zassert_false(nt_rec_from_response(PROTO_CMD_REC_STATUS, PROTO_ST_OK,
+                                       st_rec, 0U, &rec), "no payload");
+    zassert_false(nt_rec_from_response(PROTO_CMD_REC_STATUS,
+                                       PROTO_ST_BUSY, st_rec, 1U, &rec),
+                  "error says nothing");
+
+    zassert_true(nt_rec_from_response(PROTO_CMD_REC_START_ALL, PROTO_ST_OK,
+                                      NULL, 0U, &rec) && rec, "started");
+    zassert_true(nt_rec_from_response(PROTO_CMD_REC_START,
+                                      PROTO_ST_RECORDING, NULL, 0U, &rec) &&
+                 rec, "already recording");
+    zassert_false(nt_rec_from_response(PROTO_CMD_REC_START,
+                                       PROTO_ST_NOT_SYNCED, NULL, 0U, &rec),
+                  "refused start says nothing");
+    zassert_true(nt_rec_from_response(PROTO_CMD_REC_STOP, PROTO_ST_OK,
+                                      NULL, 0U, &rec) && !rec, "stopped");
+    zassert_true(nt_rec_from_response(PROTO_CMD_REC_STOP,
+                                      PROTO_ST_NOT_RECORDING, NULL, 0U,
+                                      &rec) && !rec, "was not recording");
+    zassert_false(nt_rec_from_response(PROTO_CMD_GET_TIME, PROTO_ST_OK,
+                                       st_rec, 1U, &rec), "other command");
+}
+
+ZTEST(recording, test_parse_get_time)
+{
+    /* now_us 0x0102030405060708, sync_state 2, then 8 more bytes. */
+    static const uint8_t p[18] = {
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x02,
+        0, 0, 0, 0, 0, 0, 0, 0, 0xAA
+    };
+    int64_t now = 0;
+    uint8_t ss  = 0U;
+
+    zassert_true(nt_parse_get_time(p, 17U, &now, &ss), "17 B");
+    zassert_equal(now, 0x0102030405060708LL, "now_us");
+    zassert_equal(ss, 2U, "sync_state");
+    zassert_true(nt_parse_get_time(p, 18U, &now, &ss), "longer accepted");
+    zassert_false(nt_parse_get_time(p, 16U, &now, &ss), "short");
 }

@@ -7,7 +7,7 @@ project(sismo_receiver_test_node_table LANGUAGES C)
 
 set(APP_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
 
-target_include_directories(app PRIVATE ${APP_SRC}/central)
+target_include_directories(app PRIVATE ${APP_SRC}/central ${APP_SRC}/protocol)
 
 target_sources(app PRIVATE
     src/test_node_table.c
