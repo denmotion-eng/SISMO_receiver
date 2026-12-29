@@ -427,7 +427,9 @@ Denis 2026-12-28; node changes, `timesync.md` sections 5 and 6):
 ```
 
 `REC_START_ALL` with a future `start_at_us` is accepted only when locked (`NOT_SYNCED` otherwise),
-so all four nodes start from the same clock.
+so all four nodes start from the same clock. Sent to every node (0xFF), it starts all or none: the
+receiver first checks that every ready node is locked (`NOT_ALL_SYNCED` otherwise, nothing sent;
+`relay_protocol.md` RP-14). It reports each node's `sync_state` to the host.
 
 ---
 

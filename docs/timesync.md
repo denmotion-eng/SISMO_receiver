@@ -228,6 +228,11 @@ section 5; node protocol change, to propose in SISMO_node with the beacon):
   (preview: 1.4 kB/s).
 - During a download it goes on as usual. With D the interval change does not matter.
 - The host may not send `SYNC_BEACON` (RP-5, `RELAY_REFUSED`), as already built.
+- **Each node locks on its own** (decided by Denis 2026-12-28, `relay_protocol.md` RP-14): its
+  own link, event counter and filter, onto the one receiver clock. The receiver reads every ready
+  node's `GET_TIME` every 2 s and reports `sync_state` per node. `REC_START_ALL` to every node
+  starts all or none: without `allow_unsynced`, it goes out only if a fresh read shows every ready
+  node locked (`NOT_ALL_SYNCED` otherwise).
 
 ## 8. Measuring it (proposal TS-6, TS-7)
 

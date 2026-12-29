@@ -2,8 +2,9 @@
 
 Status: **approved v1** (step R2, decisions by Denis 2026-12-23; RP-3 and RP-5 with changes;
 RP-9 to RP-12 added the same day; RP-13, GPS quality in `R_SET_TIME`, added 2026-12-28 in R6.
-`R_SET_TIME` and `R_GET_TIME` answered `UNSUPPORTED` until then, so their new fields keep
-`relay_protocol_version` 1).
+`R_SET_TIME` and `R_GET_TIME` answered `UNSUPPORTED` until then; RP-14, per-node `sync_state` and
+the all-or-none `REC_START_ALL`, added the same day. `R_NODE_STATE` grows by one byte, so
+`relay_protocol_version` becomes 2 with R6).
 Implementation starts in step R4. The decisions **RP-n** are listed in section 10. The clock
 details (section 7) are designed in R6 with node step 9.
 
@@ -90,6 +91,7 @@ higher, so the host can always tell who answered.
 | 0x23 | `RELAY_REFUSED` | A node address | The host may not send this through the receiver: `SYNC_BEACON` (the receiver is the only beacon source, section 7), a request over 64 bytes, or a command not allowed to every node at once (section 4.3) |
 | 0x24 | `DOWNLOAD_ACTIVE` | A node address | `SESS_READ` while another node is downloading through the receiver (section 4.4) |
 | 0x25 | `GPS_NOT_READY` | `R_SET_TIME` mode 0 | The GPS quality check has not passed long enough for a first step (section 7, GPS quality) |
+| 0x26 | `NOT_ALL_SYNCED` | `REC_START_ALL` to 0xFF | Not every ready node is locked to the receiver clock: nothing was sent to any node (section 4.3, RP-14) |
 
 A response the receiver makes on a node's behalf carries that node's `addr` and the request's `id`
 and `seq`, and no payload. **Every request gets exactly one response**, from the node or from the
@@ -134,6 +136,21 @@ comes back with its own `addr` (**RP-3**).
 
 - For `REC_START_ALL` (P-1): one frame from the host, the same session ID and `start_at_us` to
   every node, sent within a few connection events of each other.
+- **`REC_START_ALL` starts every node or none** (**RP-14**, decided by Denis 2026-12-28). Unless
+  the request sets `allow_unsynced` (node step 9, the user confirmed an unsynced start), the
+  receiver first reads `GET_TIME` from every ready node, fresh, not from its 2 s poll. Only if
+  every one answers `sync_state` 2 (locked) does it send `REC_START_ALL`. Otherwise it sends
+  nothing to any node and answers once per ready node, with that node's `addr` and
+  `NOT_ALL_SYNCED` (0x26), so the host gets the usual one response per node and knows that none
+  started. The host then shows which nodes are not locked (`sync_state` in `R_GET_STATUS`).
+  - The check adds one or two connection intervals (30–60 ms) before the start; the host picks
+    `start_at_us` with that margin.
+  - A node that drops between the check and the start still answers for itself (`NOT_SYNCED` or
+    `NODE_LOST`): the check narrows the window, the node's own check stays the backstop.
+  - Applies to nodes whose protocol has time sync (node step 9, from `GET_VERSION`); until then
+    the fan-out is as before.
+  - "Every ready node" is the nodes connected and ready now. A node in the list that is not
+    connected does not stop the start (open, see section 10).
 - **One frame must never erase, update or renumber every node at once.** These commands to 0xFF
   are answered once, with `addr` 0xFF and `RELAY_REFUSED`, and nothing is sent to any node:
 
@@ -192,7 +209,8 @@ within 5 s gets the stored response and is not run again.
 | 0x8F | `R_ENTER_UF2` | — | — |
 
 **`R_GET_VERSION`** response: u8 `major`, u8 `minor`, u8 `patch`, u8 `relay_protocol_version`
-(1), char[8] `extra`, char[8] `git_hash`, u16 `max_envelope_len` (host to receiver: 65), u8
+(1 in R4 and R5, 2 from R6), char[8] `extra`, char[8] `git_hash`, u16 `max_envelope_len` (host to
+receiver: 65), u8
 `max_nodes` (4). Same layout as the node's `GET_VERSION`, plus `max_nodes`.
 
 **`R_GET_STATUS`** response: u8 `clock_state` (as `R_GET_TIME`), u8 `scanning`, u8 `count`, then
@@ -215,7 +233,7 @@ Node entry:
 | u16 | `att_mtu` | |
 | u32 | `events_forwarded` | Node events sent to the host |
 | u32 | `events_dropped` | Node events dropped in the receiver (USB too slow) |
-| u8 | reserved | 0 |
+| u8 | `sync_state` | The node's `GET_TIME` `sync_state`: 0 none, 1 acquiring, 2 locked; 0xFF not known yet. Read by the receiver (section 7, RP-14) |
 
 Duplicate entry: a node seen advertising a `node_id` that a connected node already has, so it is
 not connected (section 6). Kept until the receiver reboots or the duplicate is not seen for 60 s.
@@ -262,7 +280,7 @@ in R4 (the `XIAO-SENSE` drive appears).
 
 | ID | Name | Payload |
 | --- | --- | --- |
-| 0xF0 | `R_NODE_STATE` | u8 `node_id`, u8 `slot`, u8 `link_state` (0 down, 2 ready), u8 `reason` (HCI disconnect reason when down, else 0), u8 `wheel` |
+| 0xF0 | `R_NODE_STATE` | u8 `node_id`, u8 `slot`, u8 `link_state` (0 down, 2 ready), u8 `reason` (HCI disconnect reason when down, else 0), u8 `wheel`, u8 `sync_state` (as in `R_GET_STATUS`). Sent when a link goes ready or down, and when a ready node's `sync_state` changes (RP-14) |
 | 0xF1 | `R_SCAN_RESULT` | u8[6] `bt_addr`, u8 `bt_addr_type`, i8 `rssi_dbm`, u8 `node_id` (0 if the name is `SISMO`), u8 `flags` (bit 0 connected, bit 1 in the node list, bit 2 duplicate `node_id`), char[16] `name` |
 
 `seq` counts each event stream from 0 at boot, as for the node's events.
@@ -456,6 +474,13 @@ there: it is not recording). Built on both sides in R6 and node step 9.
 **Beacons are the receiver's.** After the first lock it sends `SYNC_BEACON` to every ready node;
 the host may not send `SYNC_BEACON` itself (`RELAY_REFUSED`).
 
+**Each node's lock, seen by the receiver** (**RP-14**). Every node locks on its own link,
+independently of the others, onto the same receiver clock. The receiver reads `GET_TIME` from each
+ready node every 2 s (starting value; the four reads staggered), as its own request, not forwarded
+to the host, and keeps `sync_state` in its node table: `R_GET_STATUS` gives it per node, and
+`R_NODE_STATE` is sent again when it changes. The same reads give the node's time against the
+receiver's, for the log. `REC_START_ALL` to 0xFF uses a fresh read (section 4.3).
+
 Possible later: the GNSS module's PPS output on a XIAO pin for a much more exact UTC (one wire and
 a timer capture). Not needed for the 1 ms target between nodes.
 
@@ -545,10 +570,16 @@ Also decided:
 | # | Question | Decision |
 | --- | --- | --- |
 | RP-13 | When GPS time is good enough for the clock | The receiver checks it: `R_SET_TIME` modes 0 and 1 carry NAV-PVT `fixType`, `numSV`, `tAcc`, the `validDate`, `validTime`, `fullyResolved` and `gnssFixOK` flags, and NAV-TIMEUTC `validUTC`. Graded good (≥ 6 satellites, `tAcc` ≤ 1 µs) or usable (≥ 4, ≤ 10 µs), both needing all flags and a 3D fix. First step only after `M` (10) good samples in a row (`GPS_NOT_READY` otherwise); not usable samples are never applied and count as GPS lost; leaving GPS lost needs `M` good again. Starting values, set in R6 (section 7) |
+| RP-14 | Locking 4 nodes, and starting them together | Each node locks on its own link; the receiver reads every ready node's `GET_TIME` every 2 s and reports `sync_state` per node (`R_GET_STATUS` node entry, `R_NODE_STATE`). `REC_START_ALL` to 0xFF starts every ready node or none: without `allow_unsynced`, the receiver checks with a fresh `GET_TIME` that all are locked, else sends nothing and answers `NOT_ALL_SYNCED` for each (section 4.3). `R_NODE_STATE` grows by one byte, so `relay_protocol_version` 2 |
 
-**Node protocol change needed (to propose in SISMO_node, with node step 9):** a way for the
-receiver to tell the nodes to drop their sync after a step (proposal: a u8 `epoch` in
-`SYNC_BEACON`, section 7). Every other decision needs no change to the node protocol.
+**Open (RP-14):** whether `REC_START_ALL` should also refuse when a node in the node list (RP-4)
+is not connected, so a session never starts with a wheel missing.
+
+**Node protocol changes needed (to propose in SISMO_node, with node step 9):** a way for the
+receiver to tell the nodes to drop their sync after a step (`epoch` in `SYNC_BEACON`, section 7),
+and the changes decided in `timesync.md` (TS-3, TS-4): `event_counter`, `flags` and `boot_id` in
+`SYNC_BEACON`, `allow_unsynced` in `REC_START` and `REC_START_ALL`, the `SYNC_DEGRADED` block flag.
+The relay decisions themselves need no node change.
 
 ## 11. Host side (for R4)
 
