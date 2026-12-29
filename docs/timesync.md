@@ -1,7 +1,7 @@
 # Time sync — design proposal (R6, with node step 9)
 
 **Status: draft proposal for Denis (2026-12-24). Decided so far (2026-12-28): the recording
-rules of section 5, the `REC_START` flags and `boot_id` of section 6, the GPS quality gate of section 4. The rest is not decided yet.** The proposals are
+rules of section 5, the `REC_START` flags and `boot_id` of section 6, the GPS quality gate of section 4; 2026-12-29: sync method D (TS-1), the loop rules of section 4. The rest is not decided yet.** The proposals are
 numbered TS-1 to TS-8 (section 9). The interface and the clock rules are already decided
 (`relay_protocol.md` section 7, RP-5 and RP-9 to RP-12) and are not reopened. This document
 proposes the method: how the nodes follow the receiver clock, and how the receiver clock follows GPS.
@@ -39,7 +39,7 @@ A trap in B: with one beacon every 1.000 s and a 30 ms interval, the beacon land
 different phases of the interval (1000 / 30 = 33.3), so "the least-delayed beacon" is not always
 near zero delay. B needs random timing (dither) on each beacon.
 
-## 2. Better option: stamp the connection event, not the queue (proposal TS-1)
+## 2. Better option: stamp the connection event, not the queue (TS-1, decided)
 
 **Found while preparing R6:** both chips run Nordic's SoftDevice Controller. It can report, for every
 connection event, the **anchor point**: the start of the event, on the controller's own clock, in µs,
@@ -77,7 +77,7 @@ least 20 times better, and the filter is simpler. RD-4 rejected option A (radio 
 needed network-core firmware of our own. D does not: the stock `ipc_radio` image with two Kconfig
 options (`BT_CTLR_SDC_CONN_ANCHOR_POINT_REPORT`, `MPSL_TRIGGER_IPC_TASK_ON_RTC_START`) is enough.
 
-**Proposal TS-1:** use D. Keep B as the fallback if the spike (TS-8) shows a blocker on the node.
+**TS-1, decided by Denis 2026-12-29:** use D, after the spike (TS-8). B stays the fallback if the spike shows a blocker on the node. Recorded in SISMO_node as an RD-4 amendment (`docs/review_2026-12-20.md`).
 D amends RD-4, so it is a node decision: proposed in SISMO_node first.
 
 ## 3. Clocks on each side (facts, from the builds and the sample)
@@ -264,7 +264,7 @@ host-clock mode (2) on the bench.
 
 | # | Proposal | Where |
 | --- | --- | --- |
-| TS-1 | Sync method D (anchor points), B as fallback. Amends RD-4 | Node first (SISMO_node), then here |
+| TS-1 | **Decided 2026-12-29:** sync method D (anchor points), B as fallback. RD-4 amendment in SISMO_node | Both |
 | TS-2 | Receiver GPS loop: model, lower envelope of 5, acquire 20 s, lock and track PI, slew 50 / 5 ppm. **Decided:** GPS quality gate in the receiver (RP-13) | Here |
 | TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min. **Decided:** a session keeps its starting time base; unsynced: beacons measured only; synced past the holdover limit: `SYNC_DEGRADED` | Node |
 | TS-4 | `SYNC_BEACON` 20 bytes: `event_counter`, `epoch`, `flags`, `boot_id`; protocol version up. **Decided:** `boot_id`, a new receiver clock ignored while recording; `REC_START` / `REC_START_ALL` `start_flags` bit 0 `allow_unsynced` | Node first |
