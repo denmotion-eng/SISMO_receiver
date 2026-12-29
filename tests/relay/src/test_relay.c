@@ -15,6 +15,7 @@
 #include "proto_defs.h"
 #include "proto_frame.h"
 #include "relay_core.h"
+#include "sismo_le.h"
 
 /* Build an envelope addr + request frame into env. */
 static size_t prv_env(uint8_t *env, size_t cap, uint8_t addr, uint8_t id,
@@ -513,4 +514,128 @@ ZTEST(receiver_cmds, test_dedup)
     zassert_false(relay_dedup_check(&d, 0x84U, 1U, 6000U, &st), "5 s on");
     zassert_false(relay_dedup_check(&d, 0x84U, 2U, 2000U, &st), "new seq");
     zassert_false(relay_dedup_check(&d, 0x82U, 1U, 2000U, &st), "new id");
+}
+
+/* ---- Clock commands and arrival stamps (step R6) ----------------------- */
+
+ZTEST_SUITE(clock_cmds, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST(clock_cmds, test_parse_set_time)
+{
+    /* utc_us 0x0102030405060708, mode 1, fix 3, 9 SV, flags 0x1F,
+     * tAcc 0x000001F4 (500 ns). */
+    static const uint8_t p[16] = {
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+        0x01, 0x03, 0x09, 0x1F, 0xF4, 0x01, 0x00, 0x00
+    };
+    relay_set_time_t r = { 0 };
+
+    zassert_equal(relay_parse_set_time(p, 16U, &r), 0U, "ok");
+    zassert_equal(r.utc_us, 0x0102030405060708LL, "utc_us");
+    zassert_equal(r.mode, 1U, "mode");
+    zassert_equal(r.q.fix_type, 3U, "fix");
+    zassert_equal(r.q.num_sv, 9U, "sv");
+    zassert_equal(r.q.gps_flags, 0x1FU, "flags");
+    zassert_equal(r.q.t_acc_ns, 500U, "tAcc");
+    zassert_equal(relay_parse_set_time(p, 15U, &r), PROTO_ST_BAD_LENGTH,
+                  "15 B");
+    zassert_equal(relay_parse_set_time(p, 9U, &r), PROTO_ST_BAD_LENGTH,
+                  "old 9-byte request");
+}
+
+ZTEST(clock_cmds, test_pack_set_time)
+{
+    static const uint8_t want[6] = { 0x18, 0xFC, 0xFF, 0xFF, 0x01, 0x02 };
+    rc_set_rsp_t r = { -1000, 1U, 2U };
+    uint8_t      out[6];
+
+    zassert_equal(relay_pack_set_time(&r, out), 6U, "len");
+    zassert_mem_equal(out, want, 6U, "payload");
+}
+
+ZTEST(clock_cmds, test_pack_get_time)
+{
+    rc_info_t i = {
+        .now_us = 1767225600000000LL, .clock_state = 2U, .time_source = 1U,
+        .hold_flags = 0x05U, .ms_since_gps = 0xFFFFFFFFU,
+        .last_offset_us = -2, .max_offset_us = 300, .rate_ppb = -20000,
+        .gps_quality = 2U, .gps_good_run = 255U
+    };
+    uint8_t out[29];
+
+    zassert_equal(relay_pack_get_time(&i, out), 29U, "len");
+    zassert_equal(le_get_i64(&out[0]), 1767225600000000LL, "now");
+    zassert_equal(out[8], 2U, "state");
+    zassert_equal(out[9], 1U, "source");
+    zassert_equal(out[10], 0x05U, "hold");
+    zassert_equal(le_get_u32(&out[11]), 0xFFFFFFFFU, "ms since gps");
+    zassert_equal(le_get_i32(&out[15]), -2, "last");
+    zassert_equal(le_get_i32(&out[19]), 300, "max");
+    zassert_equal(le_get_i32(&out[23]), -20000, "rate");
+    zassert_equal(out[27], 2U, "quality");
+    zassert_equal(out[28], 255U, "good run");
+}
+
+ZTEST(clock_cmds, test_stamp_order)
+{
+    /* Two frames 00 a b 00 | 00 c 00 in three USB chunks. */
+    static const uint8_t c1[] = { 0x00, 0x11, 0x22 };
+    static const uint8_t c2[] = { 0x00, 0x00, 0x33 };
+    static const uint8_t c3[] = { 0x00 };
+    relay_stamp_t s;
+    int64_t       t = 0;
+
+    relay_stamp_init(&s);
+    zassert_false(relay_stamp_take(&s, &t), "nothing yet");
+    relay_stamp_put(&s, c1, sizeof(c1), 100);
+    relay_stamp_put(&s, c2, sizeof(c2), 200);
+    relay_stamp_put(&s, c3, sizeof(c3), 300);
+    zassert_true(relay_stamp_take(&s, &t) && (t == 100), "1st 00");
+    zassert_true(relay_stamp_take(&s, &t) && (t == 200), "end of frame 1");
+    zassert_true(relay_stamp_take(&s, &t) && (t == 200), "start of 2");
+    zassert_true(relay_stamp_take(&s, &t) && (t == 300), "end of frame 2");
+    zassert_false(relay_stamp_take(&s, &t), "all taken");
+}
+
+ZTEST(clock_cmds, test_stamp_overrun)
+{
+    static const uint8_t z = 0x00;
+    relay_stamp_t s;
+    int64_t       t = 0;
+    uint32_t      k;
+
+    relay_stamp_init(&s);
+    /* RELAY_STAMP_N + 2 delimiters before the thread reads any: the first
+     * two stamps are lost, the rest come in order. */
+    for (k = 0U; k < (RELAY_STAMP_N + 2U); k++)
+    {
+        relay_stamp_put(&s, &z, 1U, (int64_t)k);
+    }
+    zassert_false(relay_stamp_take(&s, &t), "lost 0");
+    zassert_false(relay_stamp_take(&s, &t), "lost 1");
+    for (k = 2U; k < (RELAY_STAMP_N + 2U); k++)
+    {
+        zassert_true(relay_stamp_take(&s, &t), "kept %u", k);
+        zassert_equal(t, (int64_t)k, "stamp %u", k);
+    }
+    zassert_false(relay_stamp_take(&s, &t), "all taken");
+}
+
+ZTEST(clock_cmds, test_dedup_payload)
+{
+    static const uint8_t pl[6] = { 1, 2, 3, 4, 5, 6 };
+    relay_dedup_t  d  = { 0 };
+    uint8_t        st = 0U;
+    uint16_t       n  = 99U;
+    const uint8_t *p;
+
+    relay_dedup_store(&d, 0x85U, 7U, 0x00U, 0U);
+    relay_dedup_store_payload(&d, pl, 6U);
+    zassert_true(relay_dedup_check(&d, 0x85U, 7U, 10U, &st), "repeat");
+    p = relay_dedup_payload(&d, &n);
+    zassert_equal(n, 6U, "len");
+    zassert_mem_equal(p, pl, 6U, "payload");
+    relay_dedup_store(&d, 0x84U, 8U, 0x00U, 20U);
+    (void)relay_dedup_payload(&d, &n);
+    zassert_equal(n, 0U, "a later command keeps no payload");
 }

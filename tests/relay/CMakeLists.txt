@@ -11,6 +11,7 @@ target_include_directories(app PRIVATE
     ${APP_SRC}/common
     ${APP_SRC}/protocol
     ${APP_SRC}/relay
+    ${APP_SRC}/timesync
 )
 
 target_sources(app PRIVATE

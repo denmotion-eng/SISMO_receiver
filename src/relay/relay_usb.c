@@ -18,7 +18,9 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/ring_buffer.h>
 
+#include "relay_core.h"
 #include "relay_usb.h"
+#include "timesync.h"
 #include "usb_device.h"
 
 LOG_MODULE_REGISTER(relay_usb, LOG_LEVEL_INF);
@@ -44,15 +46,22 @@ static K_SEM_DEFINE(s_tx_sem, 0, 1);
 static K_MUTEX_DEFINE(s_tx_mutex);
 static struct k_sem *s_rx_sem;
 
+/* Arrival stamp of each 0x00 put into s_rx_ring (step R6). */
+static struct k_spinlock s_stamp_lock;
+static relay_stamp_t     s_stamp;
+
 /* ---- Private helpers --------------------------------------------------- */
 
 static void prv_isr(const struct device *dev, void *user)
 {
-    uint8_t  tmp[RU_ISR_CHUNK];
-    uint8_t *p;
-    uint32_t n;
-    int      rd;
-    int      sent;
+    uint8_t          tmp[RU_ISR_CHUNK];
+    uint8_t         *p;
+    uint32_t         n;
+    uint32_t         put;
+    int64_t          t_us;
+    k_spinlock_key_t key;
+    int              rd;
+    int              sent;
 
     (void)user;
 
@@ -63,8 +72,13 @@ static void prv_isr(const struct device *dev, void *user)
             rd = uart_fifo_read(dev, tmp, (int)sizeof(tmp));
             if (rd > 0)
             {
-                /* A full ring drops bytes: the COBS stream resyncs. */
-                (void)ring_buf_put(&s_rx_ring, tmp, (uint32_t)rd);
+                /* A full ring drops bytes: the COBS stream resyncs. Only
+                 * the bytes put get stamps, so the order stays exact. */
+                t_us = ts_local_us();
+                put  = ring_buf_put(&s_rx_ring, tmp, (uint32_t)rd);
+                key  = k_spin_lock(&s_stamp_lock);
+                relay_stamp_put(&s_stamp, tmp, (size_t)put, t_us);
+                k_spin_unlock(&s_stamp_lock, key);
                 if (s_rx_sem != NULL)
                 {
                     k_sem_give(s_rx_sem);
@@ -124,6 +138,15 @@ int32_t relay_usb_init(struct k_sem *rx_sem)
 size_t relay_usb_read(uint8_t *buf, size_t cap)
 {
     return (size_t)ring_buf_get(&s_rx_ring, buf, (uint32_t)cap);
+}
+
+bool relay_usb_zero_stamp(int64_t *t_us)
+{
+    k_spinlock_key_t key = k_spin_lock(&s_stamp_lock);
+    bool             ok  = relay_stamp_take(&s_stamp, t_us);
+
+    k_spin_unlock(&s_stamp_lock, key);
+    return ok;
 }
 
 int32_t relay_usb_send(const uint8_t *buf, size_t len, k_timeout_t timeout)

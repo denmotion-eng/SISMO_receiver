@@ -9,6 +9,7 @@ target_include_directories(app PRIVATE
     src/protocol
     src/central
     src/relay
+    src/timesync
 )
 
 target_sources(app PRIVATE
@@ -24,6 +25,8 @@ target_sources(app PRIVATE
     src/relay/relay.c
     src/relay/relay_usb.c
     src/relay/usb_device.c
+    src/timesync/rclock.c
+    src/timesync/timesync.c
 )
 
 # SISMO copy of the USB CDC ACM class (Apache-2.0, from Zephyr, through

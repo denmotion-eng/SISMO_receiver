@@ -6,6 +6,7 @@
 #ifndef RELAY_USB_H
 #define RELAY_USB_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -21,6 +22,14 @@ int32_t relay_usb_init(struct k_sem *rx_sem);
 
 /** Take up to cap received bytes. @return bytes copied. */
 size_t relay_usb_read(uint8_t *buf, size_t cap);
+
+/**
+ * @brief  Call for each 0x00 byte taken by relay_usb_read(), in order: its
+ *         arrival time (ts_local_us() in the USB ISR), step R6.
+ *
+ * @return true and *t_us set, or false if the stamp was lost.
+ */
+bool relay_usb_zero_stamp(int64_t *t_us);
 
 /**
  * @brief  Queue one whole wire frame for the host, or none of it.

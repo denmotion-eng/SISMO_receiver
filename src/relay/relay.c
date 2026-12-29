@@ -17,9 +17,10 @@
  * 1 s (responses) or 5 s (bulk, the node's stall time).
  *
  * Receiver commands: R_GET_VERSION, R_GET_STATUS, R_REBOOT, R_ENTER_UF2
- * (R4); R_SCAN, R_GET_NODES, R_SET_NODES (R5). R_SET_TIME and R_GET_TIME
- * answer UNSUPPORTED until R6. A repeated (id, seq) of a state-changing
- * command within 5 s is answered again without running it (section 5).
+ * (R4); R_SCAN, R_GET_NODES, R_SET_NODES (R5); R_SET_TIME, R_GET_TIME
+ * (R6, the clock in timesync.c; a sample's arrival is stamped in the USB
+ * ISR). A repeated (id, seq) of a state-changing command within 5 s is
+ * answered again without running it (section 5).
  *
  * Downloads: the relay tells the central which node downloads (section
  * 4.4), so the other links get a longer interval and scanning pauses.
@@ -45,6 +46,7 @@
 #include "relay.h"
 #include "relay_core.h"
 #include "relay_usb.h"
+#include "timesync.h"
 
 LOG_MODULE_REGISTER(relay, LOG_LEVEL_INF);
 
@@ -213,7 +215,7 @@ static uint16_t prv_build_status(uint8_t *out, size_t cap)
     size_t              i;
 
     (void)memset(&s_status, 0, sizeof(s_status));
-    s_status.clock_state = 0U;   /* not set: the clock comes in R6 */
+    s_status.clock_state = ts_clock_state();
     s_status.scanning    = central_scanning() ? 1U : 0U;
     s_status.count       = (uint8_t)count;
     (void)k_mutex_lock(&s_mtx, K_FOREVER);
@@ -296,6 +298,47 @@ static uint8_t prv_state_cmd(const relay_env_t *e)
     return st;
 }
 
+/* R_SET_TIME: run, fill the response payload, return the status. */
+static uint8_t prv_set_time(const relay_env_t *e, bool have_t, int64_t t_arr,
+                            uint8_t *pl, uint16_t *plen)
+{
+    relay_set_time_t req;
+    rc_set_rsp_t     rsp;
+    rc_result_t      r;
+    uint8_t          st;
+
+    *plen = 0U;
+    st = relay_parse_set_time(e->payload, e->payload_len, &req);
+    if (st != 0U)
+    {
+        return st;
+    }
+    if (!have_t)
+    {
+        /* Stamp lost (should not happen): no arrival time, no sample. */
+        LOG_WRN("R_SET_TIME without an arrival stamp: refused");
+        return (uint8_t)PROTO_ST_INTERNAL;
+    }
+    r = ts_set_time(t_arr, req.utc_us, req.mode, &req.q, &rsp);
+    switch (r)
+    {
+        case RC_OK:
+            st    = (uint8_t)PROTO_ST_OK;
+            *plen = relay_pack_set_time(&rsp, pl);
+            break;
+        case RC_E_RECORDING:
+            st = (uint8_t)PROTO_ST_RECORDING;
+            break;
+        case RC_E_GPS_NOT_READY:
+            st = RELAY_ST_GPS_NOT_READY;
+            break;
+        default:
+            st = (uint8_t)PROTO_ST_BAD_PARAM;   /* unknown mode */
+            break;
+    }
+    return st;
+}
+
 static void prv_reboot(bool uf2)
 {
     /* Let the response leave before the USB device goes away. */
@@ -308,7 +351,8 @@ static void prv_reboot(bool uf2)
     sys_reboot(SYS_REBOOT_COLD);
 }
 
-static void prv_receiver_cmd(const relay_env_t *e)
+static void prv_receiver_cmd(const relay_env_t *e, bool have_t,
+                             int64_t t_arr)
 {
     static const relay_version_t ver = {
         (uint8_t)APP_VERSION_MAJOR, (uint8_t)APP_VERSION_MINOR,
@@ -370,8 +414,32 @@ static void prv_receiver_cmd(const relay_env_t *e)
             }
             break;
         case RELAY_CMD_R_SET_TIME:
+            /* State-changing: a retry gets the stored response. */
+            if (relay_dedup_check(&s_dedup, e->id, e->seq, now, &st))
+            {
+                const uint8_t *sp = relay_dedup_payload(&s_dedup, &plen);
+
+                (void)memcpy(pl, sp, plen);
+            }
+            else
+            {
+                st = prv_set_time(e, have_t, t_arr, pl, &plen);
+                relay_dedup_store(&s_dedup, e->id, e->seq, st, now);
+                relay_dedup_store_payload(&s_dedup, pl, plen);
+            }
+            break;
         case RELAY_CMD_R_GET_TIME:
-            st = (uint8_t)PROTO_ST_UNSUPPORTED;   /* step R6 */
+            if (e->payload_len != 0U)
+            {
+                st = (uint8_t)PROTO_ST_BAD_LENGTH;
+            }
+            else
+            {
+                rc_info_t info;
+
+                ts_get_info(&info);
+                plen = relay_pack_get_time(&info, pl);
+            }
             break;
         default:
             st = (uint8_t)PROTO_ST_UNKNOWN_CMD;
@@ -496,7 +564,8 @@ static void prv_to_nodes(const relay_env_t *e)
     }
 }
 
-static void prv_on_wire(const uint8_t *enc, size_t enc_len)
+static void prv_on_wire(const uint8_t *enc, size_t enc_len, bool have_t,
+                        int64_t t_arr)
 {
     relay_env_t e;
     size_t      len = 0U;
@@ -521,7 +590,7 @@ static void prv_on_wire(const uint8_t *enc, size_t enc_len)
     }
     if (e.addr == RELAY_ADDR_RECEIVER)
     {
-        prv_receiver_cmd(&e);
+        prv_receiver_cmd(&e, have_t, t_arr);
     }
     else
     {
@@ -534,7 +603,9 @@ static void prv_thread(void *p1, void *p2, void *p3)
     uint8_t  chunk[RELAY_ISR_CHUNK];
     size_t   n;
     size_t   i;
-    size_t   flen = 0U;
+    size_t   flen   = 0U;
+    int64_t  t_arr  = 0;
+    bool     have_t = false;
     uint32_t now;
 
     (void)p1;
@@ -549,9 +620,14 @@ static void prv_thread(void *p1, void *p2, void *p3)
         {
             for (i = 0U; i < n; i++)
             {
+                if (chunk[i] == 0U)
+                {
+                    /* Arrival of the frame this 0x00 ends (R_SET_TIME). */
+                    have_t = relay_usb_zero_stamp(&t_arr);
+                }
                 if (proto_cobs_rx_feed(&s_rx, chunk[i], &flen))
                 {
-                    prv_on_wire(s_rx_buf, flen);
+                    prv_on_wire(s_rx_buf, flen, have_t, t_arr);
                 }
             }
             n = relay_usb_read(chunk, sizeof(chunk));

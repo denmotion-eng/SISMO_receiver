@@ -20,6 +20,7 @@
 #include "central.h"
 #include "heartbeat.h"
 #include "relay.h"
+#include "timesync.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
@@ -80,6 +81,9 @@ int main(void)
         LOG_ERR("heartbeat LED init failed (%d)", rc);
         led_ok = false;
     }
+
+    /* The clock before USB: the relay answers R_SET_TIME from it. */
+    ts_init();
 
     /* USB first: the log port comes up with the relay port. */
     rc = relay_init();

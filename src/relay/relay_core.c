@@ -510,6 +510,104 @@ uint8_t relay_parse_scan(const uint8_t *payload, uint16_t len,
     return 0U;
 }
 
+/* ---- Clock commands (step R6) ------------------------------------------ */
+
+uint8_t relay_parse_set_time(const uint8_t *payload, uint16_t len,
+                             relay_set_time_t *out)
+{
+    if ((payload == NULL) || (out == NULL) ||
+        (len != RELAY_SET_TIME_REQ_LEN))
+    {
+        return (uint8_t)PROTO_ST_BAD_LENGTH;
+    }
+    out->utc_us      = le_get_i64(&payload[0]);
+    out->mode        = payload[8];
+    out->q.fix_type  = payload[9];
+    out->q.num_sv    = payload[10];
+    out->q.gps_flags = payload[11];
+    out->q.t_acc_ns  = le_get_u32(&payload[12]);
+    return 0U;
+}
+
+uint16_t relay_pack_set_time(const rc_set_rsp_t *r, uint8_t *out)
+{
+    if ((r == NULL) || (out == NULL))
+    {
+        return 0U;
+    }
+    le_put_i32(&out[0], r->offset_us);
+    out[4] = r->applied;
+    out[5] = r->gps_quality;
+    return (uint16_t)RELAY_SET_TIME_RSP_LEN;
+}
+
+uint16_t relay_pack_get_time(const rc_info_t *i, uint8_t *out)
+{
+    if ((i == NULL) || (out == NULL))
+    {
+        return 0U;
+    }
+    le_put_i64(&out[0], i->now_us);
+    out[8]  = i->clock_state;
+    out[9]  = i->time_source;
+    out[10] = i->hold_flags;
+    le_put_u32(&out[11], i->ms_since_gps);
+    le_put_i32(&out[15], i->last_offset_us);
+    le_put_i32(&out[19], i->max_offset_us);
+    le_put_i32(&out[23], i->rate_ppb);
+    out[27] = i->gps_quality;
+    out[28] = i->gps_good_run;
+    return (uint16_t)RELAY_GET_TIME_LEN;
+}
+
+/* ---- Arrival stamps (step R6) ------------------------------------------ */
+
+void relay_stamp_init(relay_stamp_t *s)
+{
+    if (s != NULL)
+    {
+        (void)memset(s, 0, sizeof(*s));
+    }
+}
+
+void relay_stamp_put(relay_stamp_t *s, const uint8_t *b, size_t n,
+                     int64_t t_us)
+{
+    size_t i;
+
+    if ((s == NULL) || (b == NULL))
+    {
+        return;
+    }
+    for (i = 0U; i < n; i++)
+    {
+        if (b[i] == 0U)
+        {
+            s->t_us[s->put % RELAY_STAMP_N] = t_us;
+            s->put++;
+        }
+    }
+}
+
+bool relay_stamp_take(relay_stamp_t *s, int64_t *t_us)
+{
+    bool ok = false;
+
+    if ((s == NULL) || (t_us == NULL) || (s->put == s->taken))
+    {
+        return false;   /* a 0x00 the ISR did not stamp: none to take */
+    }
+    /* Each 0x00 takes its own index; one overwritten by a later 0x00
+     * (thread more than RELAY_STAMP_N behind) is lost. */
+    if ((s->put - s->taken) <= RELAY_STAMP_N)
+    {
+        *t_us = s->t_us[s->taken % RELAY_STAMP_N];
+        ok = true;
+    }
+    s->taken++;
+    return ok;
+}
+
 /* ---- Retry rule -------------------------------------------------------- */
 
 bool relay_dedup_check(const relay_dedup_t *d, uint8_t id, uint8_t seq,
@@ -540,5 +638,33 @@ void relay_dedup_store(relay_dedup_t *d, uint8_t id, uint8_t seq,
         d->seq    = seq;
         d->status = status;
         d->t_ms   = now_ms;
+        d->pl_len = 0U;
     }
+}
+
+void relay_dedup_store_payload(relay_dedup_t *d, const uint8_t *pl,
+                               uint16_t len)
+{
+    uint16_t n = len;
+
+    if ((d == NULL) || (pl == NULL))
+    {
+        return;
+    }
+    if (n > RELAY_DEDUP_PL_MAX)
+    {
+        n = RELAY_DEDUP_PL_MAX;
+    }
+    (void)memcpy(d->pl, pl, n);
+    d->pl_len = n;
+}
+
+const uint8_t *relay_dedup_payload(const relay_dedup_t *d, uint16_t *len)
+{
+    if ((d == NULL) || (len == NULL))
+    {
+        return NULL;
+    }
+    *len = d->pl_len;
+    return d->pl;
 }

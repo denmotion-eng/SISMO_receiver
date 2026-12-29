@@ -15,6 +15,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "rclock.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,6 +33,7 @@ extern "C" {
 #define RELAY_ST_RELAY_FULL     (0x22U)
 #define RELAY_ST_REFUSED        (0x23U)
 #define RELAY_ST_DL_ACTIVE      (0x24U)
+#define RELAY_ST_GPS_NOT_READY  (0x25U)
 
 /* ---- Receiver commands and events (section 5) -------------------------- */
 
@@ -293,9 +296,71 @@ uint8_t relay_parse_set_nodes(const uint8_t *payload, uint16_t len,
 uint8_t relay_parse_scan(const uint8_t *payload, uint16_t len,
                          uint16_t *duration_s);
 
+/* ---- Clock commands (sections 5 and 7, step R6) ------------------------ */
+
+#define RELAY_SET_TIME_REQ_LEN  (16U)
+#define RELAY_SET_TIME_RSP_LEN  (6U)
+#define RELAY_GET_TIME_LEN      (29U)
+
+/** An R_SET_TIME request. */
+typedef struct
+{
+    int64_t    utc_us;
+    uint8_t    mode;     /**< 0 step to GPS, 1 GPS sample, 2 host clock */
+    rc_gps_q_t q;        /**< GPS quality fields (sent as 0 in mode 2)  */
+} relay_set_time_t;
+
+/**
+ * Check an R_SET_TIME payload: i64 utc_us, u8 mode, u8 fix_type,
+ * u8 num_sv, u8 gps_flags, u32 t_acc_ns. The mode is checked by the clock.
+ * @return 0 (*out set), or PROTO_ST_BAD_LENGTH.
+ */
+uint8_t relay_parse_set_time(const uint8_t *payload, uint16_t len,
+                             relay_set_time_t *out);
+
+/** R_SET_TIME response: i32 offset_us, u8 applied, u8 gps_quality.
+ *  @return 6. out holds at least 6 bytes. */
+uint16_t relay_pack_set_time(const rc_set_rsp_t *r, uint8_t *out);
+
+/** R_GET_TIME response (29 bytes). @return 29. */
+uint16_t relay_pack_get_time(const rc_info_t *i, uint8_t *out);
+
+/* ---- Arrival stamps of host frames (R_SET_TIME, step R6) --------------- */
+
+/*
+ * The USB ISR stamps each 0x00 byte it puts into the receive ring; the
+ * relay thread takes the stamps in the same order as it reads the 0x00
+ * bytes. A frame's arrival is the stamp of the 0x00 that ends it, so the
+ * relay thread's own delays do not count. More than RELAY_STAMP_N
+ * delimiters ahead of the thread: the oldest stamps are lost (reported).
+ */
+#define RELAY_STAMP_N           (16U)
+
+typedef struct
+{
+    uint32_t put;                 /**< 0x00 bytes stamped (ISR)       */
+    uint32_t taken;               /**< 0x00 bytes taken (thread)      */
+    int64_t  t_us[RELAY_STAMP_N];
+} relay_stamp_t;
+
+void relay_stamp_init(relay_stamp_t *s);
+
+/** ISR: n bytes just put into the ring, received at t_us. */
+void relay_stamp_put(relay_stamp_t *s, const uint8_t *b, size_t n,
+                     int64_t t_us);
+
+/**
+ * Thread: the byte just read from the ring is 0x00.
+ * @return true and *t_us its stamp, or false if the stamp was lost.
+ */
+bool relay_stamp_take(relay_stamp_t *s, int64_t *t_us);
+
 /* ---- Retry rule for state-changing receiver commands (section 5) ------- */
 
-/** The last state-changing receiver command and its status. */
+/** Largest response payload kept for a retry (R_SET_TIME). */
+#define RELAY_DEDUP_PL_MAX      (8U)
+
+/** The last state-changing receiver command, its status and payload. */
 typedef struct
 {
     bool     used;
@@ -303,6 +368,8 @@ typedef struct
     uint8_t  seq;
     uint8_t  status;
     uint32_t t_ms;
+    uint8_t  pl[RELAY_DEDUP_PL_MAX];
+    uint16_t pl_len;
 } relay_dedup_t;
 
 /**
@@ -312,9 +379,18 @@ typedef struct
 bool relay_dedup_check(const relay_dedup_t *d, uint8_t id, uint8_t seq,
                        uint32_t now_ms, uint8_t *status);
 
-/** Remember a command that was run, with the status it was answered. */
+/** Remember a command that was run, with the status it was answered
+ *  (no payload). */
 void relay_dedup_store(relay_dedup_t *d, uint8_t id, uint8_t seq,
                        uint8_t status, uint32_t now_ms);
+
+/** After relay_dedup_store(): keep the response payload too (cut to
+ *  RELAY_DEDUP_PL_MAX). */
+void relay_dedup_store_payload(relay_dedup_t *d, const uint8_t *pl,
+                               uint16_t len);
+
+/** The stored payload of the last command; *len 0 if none. */
+const uint8_t *relay_dedup_payload(const relay_dedup_t *d, uint16_t *len);
 
 #ifdef __cplusplus
 }
