@@ -311,6 +311,44 @@ receiver grades every GPS sample from the module's own fields, which the backend
   session's UTC is known to be off. With no node recording, the receiver goes back to locking.
 - All numbers are starting values (TS-2), set in R6 from measurements.
 
+**The loop, step by step.** How a GPS sample that passed the gate ends up correcting the clock.
+
+1. **Lower envelope: the lowest of each 5 samples.** A GPS time reaches the receiver late,
+   delayed by the ZUBoard software and USB (about 0.3 to 3 ms, changing from one sample to the
+   next). So `offset_k = true clock error + delay_k`. The delay is never negative, so the sample
+   with the smallest offset has the least delay and is the closest to the truth. The receiver
+   keeps the lowest of each 5 samples (5 s) as one envelope point and drops the other 4. What
+   remains is the smallest delay, which the loop takes for zero. The receiver therefore runs
+   behind true UTC by about that much (about 0.75 ms in the simulation of `tests/rclock`). This
+   is the same for every node, so it does not change node-to-node sync.
+2. **Acquire, 20 s.** The first setting steps the clock to GPS time, but the receiver does not
+   yet know its crystal error (for example +20 ppm, so 20 µs gained every second). It fits a
+   straight line through the envelope points of 20 s. The slope is the crystal error: `r` is
+   corrected by it, and the clock is stepped once more to the line. This is a rough estimate,
+   refined in the next stage.
+3. **Lock, then track.** A PI loop corrects the clock from each envelope point. It has two
+   settings: lock, fast, to remove the remaining error quickly (beacons start once locked); then
+   track, slow, which smooths the noise better and follows the slow drift of the crystal (with
+   temperature, for example).
+4. **τ, the time constant: 30 s in lock, 120 s in track.** τ is about how long the loop takes to
+   remove an error. A short τ corrects quickly but follows the noise more; a long τ is smoother
+   but slower. At each point the loop makes two corrections: a lasting one to its estimate of the
+   crystal rate (integral term), and a temporary extra rate that pulls the remaining offset back
+   to zero (proportional term). The two are set for critical damping: the offset comes back to
+   zero without overshooting.
+5. **Slew cap: 50 ppm in lock, 5 ppm in track.** The loop never jumps the clock; it runs it a
+   little faster or slower until the offset is gone. The cap limits that extra rate. At 50 ppm
+   the clock corrects at most 50 µs per second, so a 1 ms error takes at least 20 s. At 5 ppm it
+   corrects at most 5 µs per second, so 1 ms takes at least 200 s. The nodes follow the receiver
+   through the beacons, so a gentle slew means they never see a jump. In track, the noise often
+   asks for more than 5 ppm, so the extra rate sits at +5 or −5 ppm much of the time; averaged
+   over 10 minutes, the rate is right to about 0.2 ppm (simulation).
+
+```
+first setting ─► step ─► acquire 20 s ─► lock (τ 30 s, ≤ 50 ppm) ─► track (τ 120 s, ≤ 5 ppm)
+                         (fit the rate)   locked → beacons start
+```
+
 ---
 
 ## 5. The BLE clocks and where each side stamps (proposed, option D)
