@@ -63,6 +63,7 @@
 
 #include <bluetooth/gatt_dm.h>
 
+#include "anchor.h"
 #include "central.h"
 #include "node_name.h"
 #include "node_table.h"
@@ -1555,6 +1556,9 @@ int32_t central_init(const central_cb_t *cb)
         LOG_ERR("Bluetooth enable failed (%d)", rc);
         return (int32_t)rc;
     }
+    /* Sync method D (R6): the links' anchor points. Without them the
+     * links still work; only the beacons would miss their reference. */
+    (void)anchor_init();
     prv_scan_kick();
     return 0;
 }

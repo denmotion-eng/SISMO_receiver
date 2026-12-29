@@ -18,6 +18,14 @@ config SISMO_STATUS_PERIOD_S
 	  The main loop logs one "alive" line with the uptime this often, so the
 	  USB log can be checked without any other activity.
 
+config SISMO_ANCHOR_SPIKE_LOG
+	bool "Log connection anchor points (spike TS-8)"
+	default n
+	help
+	  Log the anchor point of every connection event whose counter is a
+	  multiple of 32 (about once a second at 30 ms), to match with the
+	  node's log of the same events (R6 spike, timesync.md section 9).
+
 # From SISMO_node Kconfig (commit 80ccfcf), receiver defaults.
 config SISMO_CDC_ACM
 	bool "SISMO copy of the USB CDC ACM class"

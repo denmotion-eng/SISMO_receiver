@@ -282,4 +282,23 @@ host-clock mode (2) on the bench.
   difference) with µs scatter. If so, build D. If not (for example the anchor event does not cross
   the node's IPC), go back to B, designed in sections 1, 6 and 7.
 
+**TS-8 result (2026-12-29): passed, D is built.** DK node 1 (SISMO_node, spike image) and the
+XIAO, both built with `spike_anchor.conf` (`CONFIG_SISMO_ANCHOR_SPIKE_LOG=y`), 30 ms interval,
+one event in 32 logged on each side, 296 s.
+
+| Check | Result |
+| --- | --- |
+| Events matched by counter | 305 (11136 to 20992); a few reports missing on each side, as expected (a report needs a packet received) |
+| Receiver anchor minus node anchor, residual from a line | rms 0.64 µs, worst 1.66 µs, 99 % within 1.45 µs: the 1 µs resolution of the reports |
+| Rate between the two 32 kHz crystals | 19.52 ppm (both set for 50 ppm), within ±0.02 ppm in every 30 s window |
+| Curvature over 5 min | none to speak of: a quadratic fit lowers the rms only from 0.64 to 0.59 µs |
+| 32 events apart | exactly 960,000 µs on the receiver (it schedules them); 959,979–959,983 µs on the node |
+| Node RTC0 mirror minus anchor, read when the report is handled | 558 µs to 2.7 ms, never negative: the IPC channel 4 clear works |
+| Receiver `ts_local_us()` at the report minus anchor | −336.3 to −333.9 ms: a fixed offset (RTC0 and RTC1 start at different times) plus 0 to 2.5 ms of handling time; no drift, both clocks are the same crystal |
+
+The code stays: `src/central/anchor.{h,c}` here and `src/timesync/anchor.{h,c}` in SISMO_node,
+with the log option off by default. Not covered by the spike, still a risk for node step 9: the
+tie between the node's mirror (LFXO) and TIMER2 (HFXO), clocks.md §6 (a). A node's filter must
+follow a rate error of about 20 ppm; each node's crystal is its own.
+
 Every number above is a starting value, measured in R6 before it is fixed.
