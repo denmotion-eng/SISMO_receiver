@@ -253,6 +253,10 @@ static void prv_relock(rc_clock_t *c, int64_t t, int64_t e)
     {
         prv_step(c, t, prv_utc(c, t) - e);
         c->epoch++;
+        /* As after a first step: the nodes never follow a clock being
+         * tuned, so no beacons until locked again (decided 2026-12-29). A
+         * slew keeps them: the nodes stay synced and follow. */
+        c->beacons = false;
     }
     c->state = RC_ST_LOCKING;
     prv_filters_reset(c);
@@ -352,17 +356,20 @@ static void prv_update_hold(rc_clock_t *c, int64_t t)
     }
     else if ((c->state == RC_ST_HOLDING) && (c->hold == 0U))
     {
-        /* Back to locked, catching up by slew; a step if too far for it
-         * (allowed: no node records any more; nodes drop their sync). */
+        /* Back to locked, catching up by slew; too far for it: a step
+         * (allowed: no node records any more), then lock again with the
+         * beacons off, as any automatic step. */
         m = prv_pt_mean(c);
         if (prv_abs64(m) > RC_STEP_US)
         {
-            prv_step(c, t, prv_utc(c, t) - m);
-            c->epoch++;
+            prv_relock(c, t, m);
         }
-        c->state   = RC_ST_LOCKED;
-        c->grp_n   = 0U;
-        c->have_pt = false;
+        else
+        {
+            c->state   = RC_ST_LOCKED;
+            c->grp_n   = 0U;
+            c->have_pt = false;
+        }
     }
     else
     {

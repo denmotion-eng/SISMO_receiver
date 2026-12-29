@@ -112,16 +112,22 @@ again. Host-tested with the rest of the loop (simulated fixes that degrade and r
 | Phase (`clock_state`) | Method | Leaves when | Starting values |
 | --- | --- | --- | --- |
 | Acquire (1, locking) | Line fit of the envelope points over a window | 20 s of samples | Step `u0`, set `r` at once (no beacons yet) |
-| Lock (1, locking) | PI loop on the envelope offset, slew only | \|offset\| < 200 µs for 10 envelope points and `r` moved < 1 ppm in 30 s | Time constant 30 s, slew ≤ 50 ppm |
+| Lock (1, locking) | PI loop on the envelope offset, slew only | Mean of the last 10 envelope points under 200 µs, and `r` moved < 1 ppm in 30 s | Time constant 30 s, slew ≤ 50 ppm |
 | Track (2, locked) | Same PI, slower | Holding or loss of lock (RP-10) | Time constant 120 s, slew ≤ 5 ppm |
 | Hold (3) | `r` frozen, samples only measured (RP-11) | No hold bit left | — |
 
 - Beacons start at the first lock (RP-5). After that the receiver clock never steps, except by
-  `R_SET_TIME` mode 0 or mode 2 while no node records (with an `epoch` change, section 6).
+  `R_SET_TIME` mode 0 or mode 2, or an automatic re-lock above `S` = 10 ms, all only while no
+  node records (with an `epoch` change, section 6). After a step to GPS (mode 0 or automatic),
+  beacons stop until the next lock; a slew keeps them (decided 2026-12-29).
+- Loss of lock and the lock test use the filtered offset: the mean of the last 10 envelope points
+  (about 50 s). One envelope point still scatters by hundreds of µs with NAV-PVT and USB delays.
+  The size of a re-lock is the latest envelope point, so a sudden jump is corrected at once and
+  in full (decided 2026-12-29).
 - The track slew cap (5 ppm) keeps the clock the nodes follow smooth. Every node sees the same
   rate change. With D each node follows it within µs, so it adds no error between nodes.
 - Host clock (mode 2, free-running): `u0` set once, `r` = 0, never corrected (RP-9).
-- `T_gps` = 5 s, `E_max` = 1 ms and `N` = 5 (RP-10) are kept as starting values.
+- `T_gps` = 5 s, `E_max` = 1 ms (RP-10) and `S` = 10 ms are starting values.
 - Error between nodes does not depend on GPS at all: all nodes follow this one clock. GPS quality
   only sets how close it is to true UTC: a few ms with NAV-PVT, to measure (the GPS message
   latency the backend estimates, plus the USB delay, `clocks.md` 4.1).

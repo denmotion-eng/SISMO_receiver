@@ -365,7 +365,9 @@ cannot oscillate.
 - **Beacons start at the first lock** with GPS, or at once with the host clock (nothing to
   tune), so the nodes never follow a clock that is still being tuned. Until then a
   `REC_START_ALL` with a future start time gets `NOT_SYNCED` from each node, as the node protocol
-  already says.
+  already says. The same after any later step to GPS, a mode 0 or an automatic one (loss of lock,
+  leaving holding): `epoch` changes, and beacons stop until the receiver is locked again
+  (decided 2026-12-29). A slew keeps them.
 - **Once beacons have started, only slew** changes the receiver clock, so the time the nodes
   follow never jumps (RD-4 amendment). The exception is a step while no node records (below).
 - **"Recording"** counts states 1 (recording) and 2 (waiting for `start_at_us`) of the node's
@@ -382,7 +384,7 @@ on, so the nodes see nothing change. `hold_flags` gives the reasons, any number 
 | --- | --- | --- | --- |
 | 0 | A node is recording | A node reports recording | No node records any more |
 | 1 | GPS lost | No GPS sample of quality 1 or 2 for `T_gps` (starting value 5 s; the backend sends one sample a second) | `M` (10) samples of quality 2 in a row |
-| 2 | Out of tolerance | Filtered offset from GPS above `E_max` (starting value 1 ms, the sync target) for `N` samples in a row (starting value 5), so one late sample (USB delay) never counts | Back under `E_max`, or corrected after the recording |
+| 2 | Out of tolerance | Filtered offset from GPS above `E_max` (starting value 1 ms, the sync target). The filtered offset is the mean of the last 10 envelope points (about 50 s; decided 2026-12-29), so a few late samples (USB delay) never count | Back under `E_max`, or corrected after the recording |
 
 - **Bit 0, recording:** the receiver stops taking corrections from GPS and holds its rate, so two
   loops (receiver on GPS, nodes on the receiver) never run on top of each other.
@@ -392,11 +394,14 @@ on, so the nodes see nothing change. `hold_flags` gives the reasons, any number 
   crystal drifted further than expected, or GPS jumped (bad fix, leap second). This is the
   **loss of lock**. While recording nothing is corrected (bit 0 wins); the flag only says the
   session's UTC is off by more than `E_max`. With no node recording the receiver does not hold:
-  it goes back to locking at once and corrects (slew, or a step if too far).
-- **Leaving holding**, once no bit is set: back to locked, catching up by slew. If the offset is
-  too large for the slew limit, a step (with the nodes told to drop their sync, below), allowed
-  because no node records.
-- `T_gps`, `E_max`, `N` and the slew limit are starting values, set in R6 from measurements.
+  it goes back to locking at once and corrects. The size of the correction is the latest envelope
+  point (the mean would dilute a sudden jump). Up to `S` (starting value 10 ms) it slews, and the
+  nodes stay synced; above `S` it steps (the nodes told to drop their sync, below), and beacons
+  stop until the receiver is locked again (decided 2026-12-29).
+- **Leaving holding**, once no bit is set: back to locked, catching up by slew. If the filtered
+  offset is above `S`, a step instead, allowed because no node records, then locking again with
+  no beacons until locked, as above.
+- `T_gps`, `E_max`, `S` and the slew limit are starting values, set in R6 from measurements.
 
 **Knowing afterwards how far the clock was from GPS.** While holding or free-running, every GPS
 sample is still measured: the `R_SET_TIME` response gives `offset_us` with `applied` = 0, and
@@ -555,7 +560,7 @@ Also decided:
 | # | Question | Decision |
 | --- | --- | --- |
 | RP-9 | Running without GPS, on the bench and in the field | `R_SET_TIME` mode 2 sets the clock from the host's clock, `time_source` 2; the clock then free-runs, never corrected, and beacons start at once. Permanent mode, not bench-only. It stays until the host steps to GPS (mode 0, only while no node records); GPS samples meanwhile are measured, never applied |
-| RP-10 | What "loss of lock" is | Out of tolerance: the filtered offset from GPS above `E_max` (1 ms) for `N` (5) samples in a row. GPS lost: no valid sample for `T_gps` (5 s). Both hold the clock unchanged while a node records; with no node recording, out of tolerance re-locks at once. Starting values, set in R6 |
+| RP-10 | What "loss of lock" is | Out of tolerance: the filtered offset from GPS (mean of the last 10 envelope points, replacing "`N` samples in a row", 2026-12-29) above `E_max` (1 ms). GPS lost: no valid sample for `T_gps` (5 s). Both hold the clock unchanged while a node records; with no node recording, out of tolerance re-locks at once. Starting values, set in R6 |
 | RP-11 | Knowing afterwards that the clock did not follow GPS during a recording | Every GPS sample is still measured while holding or free-running (`offset_us`, `applied` = 0) and the backend logs it with the session; `R_GET_TIME` reports `hold_flags`, `max_offset_us`, `time_source`. The PC tool can correct UTC offline from that curve |
 | — | When beacons start | At the first lock with GPS, at once with the host clock |
 

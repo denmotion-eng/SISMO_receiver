@@ -270,8 +270,8 @@ timestamp (an anchor point, a USB arrival) is exact arithmetic.
  10 good └──────────────┘           └──────────────┘           └──────┬───────┘
  in a row no beacons                 no beacons          beacons start │ a node records,
  (else                                                                 │ GPS lost (5 s), or
- GPS_NOT_READY)                                          ┌─────────────▼─────┐ offset > 1 ms
-                                                         │ 3 HOLDING          │ for 5 samples
+ GPS_NOT_READY)                                          ┌─────────────▼─────┐ mean of 10
+                                                         │ 3 HOLDING          │ points > 1 ms
                                                          │ r frozen, samples  │
                                                          │ only measured      │
                                                          └────────────────────┘
@@ -299,7 +299,7 @@ receiver grades every GPS sample from the module's own fields, which the backend
 | --- | --- | --- | --- |
 | 0 not set | Nothing | Graded and counted (10 good in a row allow mode 0) | None (grab mode, §10) |
 | 1 locking: acquire | Line fit over 20 s, then step and rate set at once | Applied if usable or good | None |
-| 1 locking: lock | PI, slew only; locked when \|offset\| < 200 µs for 10 points and r moved < 1 ppm in 30 s | Applied if usable or good | None |
+| 1 locking: lock | PI, slew only; locked when the mean of the last 10 points is under 200 µs and r moved < 1 ppm in 30 s | Applied if usable or good | None |
 | 2 locked | PI, slower, slew ≤ 5 ppm | Applied if usable or good | Sent |
 | 3 holding | Runs at its last rate, unchanged | Measured, logged, not applied | Sent |
 | 4 free-running | Host clock (no GPS), never corrected | Measured, not applied | Sent |
@@ -307,8 +307,10 @@ receiver grades every GPS sample from the module's own fields, which the backend
 - **Why hold while recording:** two loops on top of each other (receiver on GPS, nodes on the
   receiver) could interact. The receiver crystal is steady over minutes, and node-to-node sync does
   not depend on GPS at all.
-- **Loss of lock** (offset > 1 ms for 5 samples): while recording it only sets a flag, so the
-  session's UTC is known to be off. With no node recording, the receiver goes back to locking.
+- **Loss of lock** (mean of the last 10 envelope points above 1 ms): while recording it only sets
+  a flag, so the session's UTC is known to be off. With no node recording, the receiver goes back
+  to locking, sized by the latest point: a slew up to 10 ms (beacons go on), a step above it
+  (new `epoch`, beacons off until locked again). Decided 2026-12-29.
 - All numbers are starting values (TS-2), set in R6 from measurements.
 
 **The loop, step by step.** How a GPS sample that passed the gate ends up correcting the clock.

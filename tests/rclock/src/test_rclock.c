@@ -84,6 +84,24 @@ static int64_t sim_err(const sim_t *s)
     return rc_utc(&s->c, sim_ctrl(s->T)) - (SIM_UTC0 + s->T);
 }
 
+/* GPS samples until locked, no step. @return seconds taken, or -1. */
+static int32_t sim_until_locked(sim_t *s, int32_t limit_s)
+{
+    rc_info_t info;
+    int32_t   i;
+
+    for (i = 0; i < limit_s; i++)
+    {
+        rc_get_info(&s->c, sim_ctrl(s->T), &info);
+        if (info.clock_state == RC_ST_LOCKED)
+        {
+            return i;
+        }
+        (void)sim_step(s, RC_MODE_GPS_SAMPLE, NULL);
+    }
+    return -1;
+}
+
 /* M good samples, the first step, then samples until locked (or limit). */
 static int32_t sim_lock(sim_t *s, int32_t limit_s)
 {
@@ -442,6 +460,9 @@ ZTEST(rclock_loop, test_gps_jump_relocks)
         (void)sim_step(&s, RC_MODE_GPS_SAMPLE, NULL);
     }
     zassert_equal(rc_epoch(&s.c), (uint8_t)(epoch + 1U), "step: new epoch");
+    zassert_false(rc_beacons_on(&s.c), "step: no beacons until locked");
+    zassert_true(sim_until_locked(&s, 600) >= 0, "locked again");
+    zassert_true(rc_beacons_on(&s.c), "beacons back at the lock");
 }
 
 ZTEST(rclock_loop, test_out_of_tolerance_while_recording)
@@ -466,6 +487,9 @@ ZTEST(rclock_loop, test_out_of_tolerance_while_recording)
     rc_set_recording(&s.c, sim_ctrl(s.T), false);
     zassert_equal(sim_state(&s), RC_ST_LOCKING, "corrects after");
     zassert_equal(rc_epoch(&s.c), (uint8_t)(epoch + 1U), "stepped: epoch");
+    zassert_false(rc_beacons_on(&s.c), "stepped: no beacons until locked");
+    zassert_true(sim_until_locked(&s, 600) >= 0, "locked again");
+    zassert_true(rc_beacons_on(&s.c), "beacons back at the lock");
 }
 
 /* Measurement, not a check: 3 seeds, 1 h each, printed for tuning (build
