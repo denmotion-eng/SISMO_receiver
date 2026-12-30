@@ -39,10 +39,12 @@ static void prv_status_log(void)
         {
             ready++;
             LOG_INF("slot %u node %u: %u responses, preview %u events %u B "
-                    "(%u lost), bulk %u events %u B, %u bad frames",
+                    "(%u lost), bulk %u events %u B, %u bad frames, %u beacons "
+                    "(%u skipped)",
                     (uint32_t)slot, (uint32_t)s.node_id, s.responses,
                     s.preview_events, s.preview_bytes, s.preview_gaps,
-                    s.bulk_events, s.bulk_bytes, s.bad_frames);
+                    s.bulk_events, s.bulk_bytes, s.bad_frames, s.beacons,
+                    s.beacon_skips);
         }
     }
     if (ready == 0U)

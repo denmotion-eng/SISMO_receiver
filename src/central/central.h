@@ -77,6 +77,8 @@ typedef struct
     uint32_t bulk_events;      /**< Frames on Bulk                       */
     uint32_t bulk_bytes;
     uint32_t bad_frames;       /**< Bad length, any channel              */
+    uint32_t beacons;          /**< SYNC_BEACON sent                     */
+    uint32_t beacon_skips;     /**< Due but not sent (old anchor, write)  */
 } central_stats_t;
 
 /** One link, for R_GET_STATUS. */

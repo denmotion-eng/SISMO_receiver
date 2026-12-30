@@ -120,3 +120,23 @@ uint8_t ts_clock_state(void)
     ts_get_info(&i);
     return i.clock_state;
 }
+
+bool ts_beacon(int64_t t_us, int64_t *utc_us, uint8_t *epoch, uint8_t *flags)
+{
+    bool on;
+
+    if ((utc_us == NULL) || (epoch == NULL) || (flags == NULL))
+    {
+        return false;
+    }
+    (void)k_mutex_lock(&s_mtx, K_FOREVER);
+    on = rc_beacons_on(&s_clk);
+    if (on)
+    {
+        *utc_us = rc_utc(&s_clk, t_us);
+        *epoch  = rc_epoch(&s_clk);
+        *flags  = rc_beacon_flags(&s_clk);
+    }
+    (void)k_mutex_unlock(&s_mtx);
+    return on;
+}

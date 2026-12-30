@@ -17,6 +17,9 @@
  *      GET_TIME in turn, one a second. Whether a node records (these and
  *      the host's REC_* answers) sets the clock's hold (relay_protocol.md
  *      7); a change of sync_state is announced again (RP-14).
+ *   -> SYNC_BEACON once a second (R6, method D), slot x 250 ms past each
+ *      second of uptime, with the link's newest anchor point on the
+ *      receiver clock, while that clock sends beacons (timesync.md 7).
  * Links are set up one at a time: the discovery manager has one instance,
  * and scanning stops while a connection is created. A link loss frees its
  * slot; scanning resumes, so the node is reconnected on its own.
@@ -52,6 +55,7 @@
 #include <string.h>
 
 #include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/crypto.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
@@ -64,6 +68,7 @@
 #include <bluetooth/gatt_dm.h>
 
 #include "anchor.h"
+#include "beacon.h"
 #include "central.h"
 #include "node_name.h"
 #include "node_table.h"
@@ -154,6 +159,11 @@ typedef struct
     bool                            polling;     /* announced: polls run */
     uint8_t                         sync_state;  /* GET_TIME, NT_SYNC_UNKNOWN */
     struct k_work_delayable         own_work;
+    /* SYNC_BEACON (R6, method D): one a second, slot x 250 ms past the
+     * second. */
+    struct k_work_delayable         beacon_work;
+    uint32_t                        beacon_seq;
+    bool                            beacon_on;   /* last try sent one */
     central_stats_t                 stats;
 } central_link_t;
 
@@ -220,6 +230,7 @@ static nt_list_t               s_list;        /* under s_lock */
 static nt_dups_t               s_dups;        /* under s_lock */
 static nt_rec_t                s_rec;         /* under s_lock */
 static uint32_t                s_connects;    /* under s_lock */
+static uint32_t                s_boot_id;     /* SYNC_BEACON boot_id */
 
 /* Scan control: system workqueue, and device_found (BT RX thread). */
 static struct k_work_delayable s_scan_work;
@@ -589,6 +600,8 @@ static void prv_connect(central_link_t *l, const bt_addr_le_t *addr,
     l->wheel   = 0U;
     l->slowed  = false;
     l->rssi    = rssi;
+    l->beacon_seq = 0U;
+    l->beacon_on  = false;
     bt_addr_le_copy(&l->addr, addr);
     (void)memset(&l->stats, 0, sizeof(l->stats));
     l->stats.node_id = ad->node_id;
@@ -852,6 +865,8 @@ static void prv_own_next(central_link_t *l)
     if (announce)
     {
         prv_announce(l);
+        (void)k_work_reschedule(&l->beacon_work,
+                                K_MSEC(bc_delay_ms(k_uptime_get(), l->slot)));
     }
     (void)k_work_reschedule(&l->own_work, K_MSEC(delay_ms));
 }
@@ -952,6 +967,124 @@ static void prv_own_work(struct k_work *work)
                 (unsigned int)l->node_id, (unsigned int)id, rc);
     }
     (void)k_work_reschedule(&l->own_work, K_MSEC(CENTRAL_REQ_TIMEOUT_MS));
+}
+
+/*
+ * SYNC_BEACON (timesync.md sections 6 and 7): the newest anchor of the
+ * link, on the receiver's UTC clock, while the clock sends beacons. Write
+ * without response; no answer (P-6). Skipped, and counted, when the
+ * newest anchor is older than BC_MAX_AGE_US.
+ */
+static void prv_beacon_work(struct k_work *work)
+{
+    struct k_work_delayable *dw = k_work_delayable_from_work(work);
+    central_link_t          *l  = CONTAINER_OF(dw, central_link_t,
+                                               beacon_work);
+    struct bt_conn          *conn = prv_link_conn(l);
+    bc_beacon_t              b    = { 0 };
+    uint8_t                  pl[BC_PAYLOAD_LEN];
+    uint8_t                  frame[CENTRAL_REQ_MAX];
+    size_t                   len = 0U;
+    int64_t                  t_anchor = 0;
+    int64_t                  age = 0;
+    uint16_t                 ev  = 0U;
+    k_spinlock_key_t         key;
+    bool                     have;
+    bool                     on;
+    bool                     sent = false;
+    bool                     stale = false;
+    int                      rc = 0;
+
+    if (conn == NULL)
+    {
+        return;   /* link gone: not rescheduled */
+    }
+    have = anchor_last(bt_conn_index(conn), &ev, &t_anchor);
+    if (have)
+    {
+        age = ts_local_us() - t_anchor;
+    }
+    on = ts_beacon(t_anchor, &b.central_time_us, &b.epoch, &b.flags);
+    if (on && (!have || !bc_fresh(age)))
+    {
+        stale = true;
+    }
+    else if (on)
+    {
+        b.beacon_seq    = l->beacon_seq;
+        b.event_counter = ev;
+        b.boot_id       = s_boot_id;
+        bc_pack(&b, pl);
+        if (proto_frame_build_request(frame, sizeof(frame),
+                                      (uint8_t)PROTO_CMD_SYNC_BEACON,
+                                      (uint8_t)b.beacon_seq, pl,
+                                      BC_PAYLOAD_LEN, &len) == PROTO_FRAME_OK)
+        {
+            rc   = bt_gatt_write_without_response(conn, l->cmd_handle, frame,
+                                                  (uint16_t)len, false);
+            sent = (rc == 0);
+        }
+    }
+    else
+    {
+        /* clock not locked (or stepped): no beacons */
+    }
+    bt_conn_unref(conn);
+
+    key = k_spin_lock(&s_lock);
+    if (sent)
+    {
+        l->beacon_seq++;
+        l->stats.beacons++;
+    }
+    else if (on)
+    {
+        l->stats.beacon_skips++;
+    }
+    else
+    {
+        /* nothing to count */
+    }
+    k_spin_unlock(&s_lock, key);
+
+    if (sent != l->beacon_on)
+    {
+        const char *why = "on";
+
+        if (!on)
+        {
+            why = "off (clock not locked)";
+        }
+        else if (stale)
+        {
+            why = "skipped (no recent anchor)";
+        }
+        else if (!sent)
+        {
+            why = "skipped (write failed)";
+        }
+        else
+        {
+            /* on */
+        }
+        LOG_INF("node %u: beacons %s", (unsigned int)l->node_id, why);
+        l->beacon_on = sent;
+    }
+    if (on && !stale && !sent)
+    {
+        LOG_WRN("node %u: SYNC_BEACON write failed (%d)",
+                (unsigned int)l->node_id, rc);
+    }
+    if (IS_ENABLED(CONFIG_SISMO_ANCHOR_SPIKE_LOG) && sent)
+    {
+        LOG_INF("BC node %u seq %u ev %u utc %lld age %lld epoch %u "
+                "flags 0x%02x", (unsigned int)l->node_id,
+                (unsigned int)b.beacon_seq, (unsigned int)ev,
+                (long long)b.central_time_us, (long long)age,
+                (unsigned int)b.epoch, (unsigned int)b.flags);
+    }
+    (void)k_work_reschedule(&l->beacon_work,
+                            K_MSEC(bc_delay_ms(k_uptime_get(), l->slot)));
 }
 
 /* GET_TIME answer: keep sync_state; once announced, a change is announced
@@ -1438,6 +1571,8 @@ static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
             (unsigned int)l->node_id, (unsigned int)l->slot,
             (unsigned int)reason);
     (void)k_work_cancel_delayable(&l->own_work);
+    (void)k_work_cancel_delayable(&l->beacon_work);
+    anchor_forget(bt_conn_index(conn));
     key = k_spin_lock(&s_lock);
     was_ready      = (l->state == LINK_READY);
     l->conn        = NULL;
@@ -1530,6 +1665,7 @@ int32_t central_init(const central_cb_t *cb)
     {
         s_links[i].slot = (uint8_t)i;
         k_work_init_delayable(&s_links[i].own_work, prv_own_work);
+        k_work_init_delayable(&s_links[i].beacon_work, prv_beacon_work);
         s_links[i].sync_state = NT_SYNC_UNKNOWN;
     }
     nt_dups_init(&s_dups);
@@ -1559,6 +1695,12 @@ int32_t central_init(const central_cb_t *cb)
     /* Sync method D (R6): the links' anchor points. Without them the
      * links still work; only the beacons would miss their reference. */
     (void)anchor_init();
+    if (bt_rand(&s_boot_id, sizeof(s_boot_id)) != 0)
+    {
+        s_boot_id = (uint32_t)k_cycle_get_32();
+        LOG_WRN("no random boot_id: cycle counter used");
+    }
+    LOG_INF("SYNC_BEACON boot_id 0x%08x", (unsigned int)s_boot_id);
     prv_scan_kick();
     return 0;
 }

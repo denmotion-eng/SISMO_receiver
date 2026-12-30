@@ -6,8 +6,8 @@
  * Local time base: the kernel's uptime, in us, 64-bit (RTC1 on the
  * nRF52840, 32,768 Hz, so about 31 us steps). RTC1 and the controller's
  * RTC0 run from the same 32.768 kHz clock, so they differ only by a fixed
- * offset: moving to the controller clock when the beacon method is
- * decided (TS-1, option D) changes no rate. Safe to call from an ISR.
+ * offset: anchor times are mapped onto this base (anchor.c, beacon.h),
+ * and the clock model stays on it. Safe to call from an ISR.
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -39,5 +39,12 @@ void ts_get_info(rc_info_t *out);
 
 /** clock_state now (R_GET_STATUS). */
 uint8_t ts_clock_state(void);
+
+/**
+ * @brief  SYNC_BEACON fields for a moment on the local clock (an anchor).
+ * @return false while beacons are off (clock not locked yet, or stepped
+ *         and not locked again); else utc_us, epoch and flags set.
+ */
+bool ts_beacon(int64_t t_us, int64_t *utc_us, uint8_t *epoch, uint8_t *flags);
 
 #endif /* TIMESYNC_H */

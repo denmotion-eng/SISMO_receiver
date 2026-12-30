@@ -28,6 +28,7 @@ target_sources(app PRIVATE
     src/relay/usb_device.c
     src/timesync/rclock.c
     src/timesync/timesync.c
+    src/timesync/beacon.c
 )
 
 # SISMO copy of the USB CDC ACM class (Apache-2.0, from Zephyr, through
