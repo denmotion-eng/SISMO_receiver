@@ -304,10 +304,28 @@ same on every node, so it cancels between nodes. The holdover figure is an upper
 receiver was still steered by the PC clock during it and moved up to about 145 µs from its
 starting rate over the 5 min (from its own `PULSE` lines, `rx_rate.py`), so this run mixes the
 receiver's loop with the node's own drift. To isolate the node's drift: a holdover run with the
-GPS samples stopped too (both crystals free). Against the RD-4 target (about 1 ms between
+GPS samples stopped too (both crystals free), done below. Against the RD-4 target (about 1 ms between
 nodes) the locked error is about 100 times smaller, and 56 µs after 5 min supports the 5 min
 `SYNC_DEGRADED` limit. Build (pulse image): flash 255,300 B, RAM 95,156 B. Not done: the
 queue-delay comparison for method B (D is built), a scope check, a multi-hour drift run.
+
+**Node holdover drift, both crystals free (2026-12-30): 9 µs after 5 min, 23 µs after 10 min.**
+Same wire and images; `bench_9d.py --track 3 --hold 10 --downloads 0 --free-hold`: node 1 off
+the receiver's list (no beacons) and no GPS samples, so the receiver free-runs on its crystal
+at its last rate and the error is the node's held rate against the receiver crystal alone. The
+receiver kept its clock usable without samples (all 601 holdover edges paired).
+
+| Since the last beacon | 1 s | 51 s | 101 s | 201 s | 301 s | 401 s | 501 s | 601 s |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Error | −2 µs | 0 | 0 | +4 µs | +9 µs | +12 µs | +17 µs | +23 µs |
+
+A straight line at 40 ns/s (0.040 ppm, the node's 16-beacon rate estimate against the truth),
+0.84 µs scatter around it; the rate between the two crystals moved 0.028 ppm in the 10 min
+(`hold_fit.py`). So the 56.5 µs of the run above came mostly from the receiver's own steering.
+For the limits of section 5: about 1 µs at the 60 s "locked" timeout and 9 µs at the 5 min
+`SYNC_DEGRADED` limit, about 25 times better than the 1 ppm assumed; the limits stay until a
+long drift run with temperature changes (the car) is done. Same run, 3 min locked: 3.6 µs rms,
+worst 11 µs; locked again 18 s after reconnecting.
 
 **GPS without a ZUBoard on the bench** (TS-7): the backend is not ready. To test the GPS loop on the
 bench, a test option in the PC tool could send the PC's clock as mode 1 samples, clearly named as a
