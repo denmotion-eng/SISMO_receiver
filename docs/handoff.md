@@ -2,8 +2,10 @@
 
 **Status: approved by Denis (2026-12-23). R1 done (`bbff55e`); R2 done, relay protocol
 approved v1 (`docs/relay_protocol.md`); R3 done (BLE central, one node); R4 done (USB
-relay, one node); R5 done on one DK (several nodes; 4 at once still to test).
-Next: R6.**
+relay, one node); R5 done on one DK (several nodes; 4 at once still to test); R6 done
+on one DK with node step 9 (time sync: 2.7 µs rms between receiver and node, measured
+with a wire; real GPS and 4 nodes still to test).
+Next: R7.**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
@@ -181,6 +183,43 @@ Steps are numbered R1… so they are not confused with the node's steps.
    its hardware timer (GPIOTE → DPPI → TIMER, as for INT1) and compares it
    with the beacon's arrival. Together with node step 9: the node's filter,
    the slew, behaviour when beacons are missed (node handoff §11).
+   **Done (2026-12-30, DK node 1, with SISMO_node step 9; design and results
+   in `docs/timesync.md`, decisions TS-1 to TS-8):**
+   - **Receiver clock** (`src/timesync/rclock.c`, host-tested): set by
+     `R_SET_TIME` (GPS samples with their quality, RP-13), acquire, lock and
+     track as a PLL, held while a node records (polled with `REC_STATUS` and
+     `GET_TIME`, RP-14); host-clock mode without GPS (RP-9).
+   - **Sync method D instead of queue-time beacons** (TS-1, decided after the
+     TS-8 spike): both radios see each connection event's anchor point at the
+     same instant, so a beacon says "event N was at receiver UTC T" and the
+     GATT delay drops out. The receiver keeps each link's anchor reports on
+     its clock (`src/central/anchor.c`). The wire was used for the end result
+     instead of the delay.
+   - **`SYNC_BEACON`**, 20 bytes (node protocol 2, proposed and built in
+     SISMO_node): one a second per ready node, staggered 250 ms by slot
+     (TS-5), with `epoch` (a step: drop your sync) and `boot_id` (a new
+     receiver clock); none after a step until locked again.
+   - **Node side** (SISMO_node 9a–9c): the LFXO–HFXO tie, beacon pairs, and
+     the node clock (acquire, lock with hysteresis, track by slew, holdover,
+     `NOT_SYNCED` starts, `SYNC_DEGRADED`).
+   **Measured:** beacons with no gap and none skipped, the anchor 5.6 to
+   26.6 ms old when sent; a beacon reaches the node about 31 ms after its
+   event, which D makes irrelevant. Receiver locked 75 s after the PC clock
+   set it; the node locked 19–26 s after its first beacon. **Wire (TS-6):**
+   the XIAO toggles D0 at an exact RTC1 tick (`src/timesync/sync_pulse.c`,
+   bench option `pulse.conf`), the DK captures it on D3 with its sample
+   timer; node UTC minus receiver UTC of each edge: locked 30 min 2.73 µs
+   rms, worst 9.5 µs; during downloads 1.36 µs rms; no beacons with both
+   crystals free 9 µs after 5 min and 23 µs after 10 min (0.040 ppm). The
+   RD-4 target is about 1 ms between nodes. Build: flash 253,500 B, RAM
+   95,092 B.
+   **Not tested or not built:** real GPS from the ZUBoard (the bench sends the
+   PC clock as GPS samples from test scripts, SISMO_node `tools/bench/`; the
+   `--fake-gps` PC tool option, TS-7, is still open); 4 nodes at once;
+   crystal drift over hours and with temperature (the holdover limits stay
+   60 s and 5 min); `REC_START_ALL` to 0xFF only when every node is locked
+   (`NOT_ALL_SYNCED`, RP-14, designed, not built: with R7). SISMO_web must
+   send `allow_unsynced` to start a node that is not locked.
 7. **R7 — Start all.** `REC_START_ALL` with a common future start time to
    every connected node; check on the logs downloaded afterwards that the
    nodes started within the sync target.
