@@ -1,7 +1,7 @@
 # Time sync — design proposal (R6, with node step 9)
 
 **Status: draft proposal for Denis (2026-12-24). Decided so far (2026-12-28): the recording
-rules of section 5, the `REC_START` flags and `boot_id` of section 6, the GPS quality gate of section 4; 2026-12-29: sync method D (TS-1), the loop rules of section 4, the beacon schedule (TS-5, built). The rest is not decided yet.** The proposals are
+rules of section 5, the `REC_START` flags and `boot_id` of section 6, the GPS quality gate of section 4; 2026-12-29: sync method D (TS-1), the loop rules of section 4, the beacon schedule (TS-5, built), the node clock starting values (TS-3). The rest is not decided yet.** The proposals are
 numbered TS-1 to TS-8 (section 9). The interface and the clock rules are already decided
 (`relay_protocol.md` section 7, RP-5 and RP-9 to RP-12) and are not reopened. This document
 proposes the method: how the nodes follow the receiver clock, and how the receiver clock follows GPS.
@@ -134,7 +134,7 @@ again. Host-tested with the rest of the loop (simulated fixes that degrade and r
 - Host-tested on `native_sim` with simulated GPS samples (delay noise, crystal drift, gaps, a
   jumped fix).
 
-## 5. Node clock (node step 9, proposal TS-3)
+## 5. Node clock (node step 9, TS-3: starting values approved 2026-12-29)
 
 For the node, to propose in SISMO_node. The beacon pairs are exact, so the node handoff §11
 proposal stays, with smaller numbers:
