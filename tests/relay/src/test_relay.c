@@ -641,3 +641,142 @@ ZTEST(clock_cmds, test_dedup_payload)
     (void)relay_dedup_payload(&d, &n);
     zassert_equal(n, 0U, "a later command keeps no payload");
 }
+
+/* ---- REC_START_ALL to every node (section 4.3, RP-14, step R7) --------- */
+
+ZTEST_SUITE(start_all, NULL, NULL, NULL, NULL, NULL);
+
+ZTEST(start_all, test_parse)
+{
+    uint8_t p[29] = { 0 };
+    uint8_t flags = 0xAAU;
+    int64_t at    = 0;
+
+    p[20] = PROTO_START_ALLOW_UNSYNCED;
+    le_put_i64(&p[21], 1700000000123456LL);
+    zassert_true(relay_start_all_parse(p, 29U, &flags, &at), "new form");
+    zassert_equal(flags, PROTO_START_ALLOW_UNSYNCED, "");
+    zassert_equal(at, 1700000000123456LL, "");
+
+    le_put_i64(&p[20], 42LL);
+    zassert_true(relay_start_all_parse(p, 28U, &flags, &at), "old form");
+    zassert_equal(flags, 0U, "old form: flags 0");
+    zassert_equal(at, 42LL, "");
+
+    zassert_false(relay_start_all_parse(p, 27U, &flags, &at), "");
+    zassert_false(relay_start_all_parse(p, 30U, &flags, &at), "");
+    zassert_false(relay_start_all_parse(NULL, 29U, &flags, &at), "");
+}
+
+ZTEST(start_all, test_margin)
+{
+    const int64_t now = 1700000000000000LL;
+
+    zassert_false(relay_start_too_soon(0, now), "start now");
+    zassert_false(relay_start_too_soon(now + RELAY_START_MARGIN_US, now),
+                  "200 ms ahead");
+    zassert_true(relay_start_too_soon(now + RELAY_START_MARGIN_US - 1, now),
+                 "just under");
+    zassert_true(relay_start_too_soon(now - 1000000LL, now), "past");
+}
+
+ZTEST(start_all, test_late_after_check)
+{
+    const int64_t now = 1700000000000000LL;
+
+    zassert_false(relay_start_too_late(0, now), "start now");
+    zassert_false(relay_start_too_late(now + RELAY_START_LATE_US, now), "");
+    zassert_true(relay_start_too_late(now + RELAY_START_LATE_US - 1, now),
+                 "");
+    zassert_true(relay_start_too_late(now - 5000LL, now), "passed");
+}
+
+static relay_sc_node_t prv_n(uint8_t id, uint8_t ss, uint8_t ver,
+                             uint32_t answers)
+{
+    relay_sc_node_t n;
+
+    n.node_id      = id;
+    n.sync_state   = ss;
+    n.proto_ver    = ver;
+    n.time_answers = answers;
+    return n;
+}
+
+/* Every node fresh and locked: GO, only once all answered. */
+ZTEST(start_all, test_all_locked_go)
+{
+    relay_sc_node_t v[3];
+    relay_sc_t      sc;
+
+    v[0] = prv_n(1U, PROTO_SYNC_LOCKED, 2U, 10U);
+    v[1] = prv_n(2U, PROTO_SYNC_LOCKED, 2U, 7U);
+    v[2] = prv_n(3U, PROTO_SYNC_LOCKED, 2U, 0U);
+    relay_sc_begin(&sc, v, 3U, 1000U);
+    zassert_true(sc.active, "");
+    zassert_equal(sc.n, 3U, "");
+    zassert_equal(relay_sc_step(&sc, v, 3U, 1000U), RELAY_SC_WAIT,
+                  "polled state is not fresh");
+    v[0].time_answers++;
+    v[2].time_answers++;
+    zassert_equal(relay_sc_step(&sc, v, 3U, 1040U), RELAY_SC_WAIT, "one left");
+    v[1].time_answers++;
+    zassert_equal(relay_sc_step(&sc, v, 3U, 1060U), RELAY_SC_GO, "");
+    zassert_false(sc.active, "done");
+    zassert_equal(relay_sc_step(&sc, v, 3U, 1070U), RELAY_SC_REFUSE,
+                  "not active");
+}
+
+/* A fresh answer not locked refuses at once, even if locked before. */
+ZTEST(start_all, test_one_not_locked_refuses)
+{
+    relay_sc_node_t v[2];
+    relay_sc_t      sc;
+
+    v[0] = prv_n(1U, PROTO_SYNC_LOCKED, 2U, 5U);
+    v[1] = prv_n(2U, PROTO_SYNC_LOCKED, 2U, 5U);
+    relay_sc_begin(&sc, v, 2U, 0U);
+    v[1].time_answers++;
+    v[1].sync_state = PROTO_SYNC_ACQUIRING;
+    zassert_equal(relay_sc_step(&sc, v, 2U, 30U), RELAY_SC_REFUSE,
+                  "node 2 lost its lock");
+    zassert_false(sc.active, "");
+}
+
+/* No fresh answer within RELAY_SC_WAIT_MS: refused. */
+ZTEST(start_all, test_timeout_refuses)
+{
+    relay_sc_node_t v[2];
+    relay_sc_t      sc;
+
+    v[0] = prv_n(1U, PROTO_SYNC_LOCKED, 2U, 5U);
+    v[1] = prv_n(2U, PROTO_SYNC_LOCKED, 2U, 5U);
+    relay_sc_begin(&sc, v, 2U, 0xFFFFFF00U);   /* across the wrap */
+    v[0].time_answers++;
+    zassert_equal(relay_sc_step(&sc, v, 2U,
+                                0xFFFFFF00U + RELAY_SC_WAIT_MS - 1U),
+                  RELAY_SC_WAIT, "");
+    zassert_equal(relay_sc_step(&sc, v, 2U, 0xFFFFFF00U + RELAY_SC_WAIT_MS),
+                  RELAY_SC_REFUSE, "node 2 never answered");
+}
+
+/* A node that leaves during the check is not waited for (RP-14: a missing
+ * node does not block); a node of protocol 1 is not checked; protocol 0
+ * (version not read) is. */
+ZTEST(start_all, test_gone_and_old_nodes)
+{
+    relay_sc_node_t v[3];
+    relay_sc_t      sc;
+
+    v[0] = prv_n(1U, PROTO_SYNC_LOCKED, 2U, 5U);
+    v[1] = prv_n(2U, 0xFFU, 1U, 0U);
+    v[2] = prv_n(3U, PROTO_SYNC_LOCKED, 0U, 3U);
+    relay_sc_begin(&sc, v, 3U, 0U);
+    zassert_equal(sc.n, 2U, "protocol 1 node not checked");
+    v[0].time_answers++;
+    zassert_equal(relay_sc_step(&sc, v, 3U, 20U), RELAY_SC_WAIT,
+                  "node 3, version unknown, still checked");
+    /* node 3 left: only nodes 1 and 2 are ready now */
+    zassert_equal(relay_sc_step(&sc, v, 2U, 40U), RELAY_SC_GO,
+                  "node 3 gone, node 1 fresh and locked, node 2 unchecked");
+}

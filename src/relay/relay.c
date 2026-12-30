@@ -56,6 +56,7 @@ LOG_MODULE_REGISTER(relay, LOG_LEVEL_INF);
 #define RELAY_PRIORITY          (7)
 /* The thread wakes at least this often to forget stale requests. */
 #define RELAY_TICK_MS           (100)
+#define RELAY_SC_TICK_MS        (10)
 /* How long a frame may wait for room in the USB ring. */
 #define RELAY_RSP_WAIT_MS       (1000)
 #define RELAY_BULK_WAIT_MS      (PROTO_BULK_STALL_MS)
@@ -113,6 +114,13 @@ static relay_out_t      s_bt_out;
 
 K_THREAD_STACK_DEFINE(s_stack, RELAY_STACK_SIZE);
 static struct k_thread  s_thread;
+
+/* REC_START_ALL to 0xFF held during its check (RP-14, R7): relay thread
+ * only. */
+static relay_sc_t       s_sc;
+static relay_env_t      s_sc_env;
+static uint8_t          s_sc_frame[RELAY_REQ_MAX];
+static int64_t          s_sc_at;      /* its start_at_us, 0 now        */
 
 /* ---- Helpers ----------------------------------------------------------- */
 
@@ -527,11 +535,174 @@ static uint8_t prv_forward(uint8_t node_id, const relay_env_t *e)
     return st;
 }
 
-static void prv_to_nodes(const relay_env_t *e)
+/* Every ready node, in turn; each answers with its own addr. */
+static void prv_fan_out(const relay_env_t *e)
 {
     uint8_t ids[RELAY_MAX_NODES];
     size_t  n;
     size_t  i;
+    uint8_t st;
+
+    n = central_ready_nodes(ids, ARRAY_SIZE(ids));
+    if (n == 0U)
+    {
+        prv_answer(&s_out, RELAY_ADDR_ALL, e->id, e->seq, RELAY_ST_NO_NODE,
+                   NULL, 0U);
+    }
+    for (i = 0U; i < n; i++)
+    {
+        st = prv_forward(ids[i], e);
+        if (st != 0U)
+        {
+            prv_answer(&s_out, ids[i], e->id, e->seq, st, NULL, 0U);
+        }
+    }
+}
+
+/* One answer per ready node, nothing sent to any (section 4.3). */
+static void prv_answer_each(const relay_env_t *e, uint8_t status)
+{
+    uint8_t ids[RELAY_MAX_NODES];
+    size_t  n;
+    size_t  i;
+
+    n = central_ready_nodes(ids, ARRAY_SIZE(ids));
+    if (n == 0U)
+    {
+        prv_answer(&s_out, RELAY_ADDR_ALL, e->id, e->seq, RELAY_ST_NO_NODE,
+                   NULL, 0U);
+    }
+    for (i = 0U; i < n; i++)
+    {
+        prv_answer(&s_out, ids[i], e->id, e->seq, status, NULL, 0U);
+    }
+}
+
+static size_t prv_sc_view(relay_sc_node_t *v, size_t cap)
+{
+    central_time_t t[RELAY_MAX_NODES];
+    size_t         n;
+    size_t         i;
+
+    n = central_time_view(t, MIN(cap, ARRAY_SIZE(t)));
+    for (i = 0U; i < n; i++)
+    {
+        v[i].node_id      = t[i].node_id;
+        v[i].sync_state   = t[i].sync_state;
+        v[i].proto_ver    = t[i].proto_ver;
+        v[i].time_answers = t[i].time_answers;
+    }
+    return n;
+}
+
+/* The check's result, from the relay thread's loop (RP-14). */
+static void prv_sc_poll(uint32_t now)
+{
+    relay_sc_node_t   v[RELAY_MAX_NODES];
+    relay_sc_result_t res;
+    rc_info_t         ti;
+    size_t            n;
+    size_t            i;
+
+    if (!s_sc.active)
+    {
+        return;
+    }
+    n   = prv_sc_view(v, ARRAY_SIZE(v));
+    res = relay_sc_step(&s_sc, v, n, now);
+    if (res == RELAY_SC_GO)
+    {
+        /* The check took time: the lead again, so the start goes out to
+         * all with room to spare or to none. */
+        (void)memset(&ti, 0, sizeof(ti));
+        ts_get_info(&ti);
+        if ((ti.clock_state != RC_ST_NOT_SET) &&
+            relay_start_too_late(s_sc_at, ti.now_us))
+        {
+            LOG_WRN("start all refused after the check: start_at %lld us "
+                    "ahead, under %lld", (long long)(s_sc_at - ti.now_us),
+                    (long long)RELAY_START_LATE_US);
+            prv_answer_each(&s_sc_env, (uint8_t)PROTO_ST_BAD_PARAM);
+            return;
+        }
+        LOG_INF("start all: %u nodes locked, checked in %u ms",
+                (unsigned int)n, (unsigned int)(now - s_sc.t0_ms));
+        prv_fan_out(&s_sc_env);
+    }
+    else if (res == RELAY_SC_REFUSE)
+    {
+        for (i = 0U; i < n; i++)
+        {
+            LOG_WRN("start all refused: node %u sync_state %u",
+                    (unsigned int)v[i].node_id, (unsigned int)v[i].sync_state);
+        }
+        prv_answer_each(&s_sc_env, RELAY_ST_NOT_ALL_SYNCED);
+    }
+    else
+    {
+        /* waiting for a fresh GET_TIME */
+    }
+}
+
+/*
+ * REC_START_ALL to 0xFF (section 4.3, RP-14, step R7): a future start too
+ * close to the receiver clock is refused (BAD_PARAM for each node); unless
+ * allow_unsynced, every ready node must be locked by a fresh GET_TIME, or
+ * none is started (NOT_ALL_SYNCED for each).
+ */
+static void prv_start_all(const relay_env_t *e)
+{
+    relay_sc_node_t v[RELAY_MAX_NODES];
+    rc_info_t       ti;
+    int64_t         at = 0;
+    uint8_t         flags = 0U;
+    size_t          n;
+
+    if (!relay_start_all_parse(e->payload, e->payload_len, &flags, &at))
+    {
+        prv_fan_out(e);   /* each node answers BAD_LENGTH */
+        return;
+    }
+    (void)memset(&ti, 0, sizeof(ti));
+    ts_get_info(&ti);
+    if ((ti.clock_state != RC_ST_NOT_SET) && relay_start_too_soon(at, ti.now_us))
+    {
+        LOG_WRN("start all refused: start_at %lld us ahead, under %lld",
+                (long long)(at - ti.now_us), (long long)RELAY_START_MARGIN_US);
+        prv_answer_each(e, (uint8_t)PROTO_ST_BAD_PARAM);
+        return;
+    }
+    if ((flags & (uint8_t)PROTO_START_ALLOW_UNSYNCED) != 0U)
+    {
+        prv_fan_out(e);   /* the user confirmed an unsynced start */
+        return;
+    }
+    if (s_sc.active)
+    {
+        prv_answer(&s_out, RELAY_ADDR_ALL, e->id, e->seq, RELAY_ST_RELAY_FULL,
+                   NULL, 0U);
+        return;
+    }
+    n = prv_sc_view(v, ARRAY_SIZE(v));
+    if (n == 0U)
+    {
+        prv_answer(&s_out, RELAY_ADDR_ALL, e->id, e->seq, RELAY_ST_NO_NODE,
+                   NULL, 0U);
+        return;
+    }
+    /* Keep the frame: s_env_in takes the next host frame. */
+    (void)memcpy(s_sc_frame, e->frame, e->frame_len);
+    s_sc_env         = *e;
+    s_sc_env.frame   = s_sc_frame;
+    s_sc_env.payload = &s_sc_frame[e->payload - e->frame];
+    s_sc_at = at;
+    relay_sc_begin(&s_sc, v, n, k_uptime_get_32());
+    central_time_refresh();
+    prv_sc_poll(k_uptime_get_32());
+}
+
+static void prv_to_nodes(const relay_env_t *e)
+{
     uint8_t st = relay_check_node_request(e);
 
     if (st != 0U)
@@ -548,21 +719,12 @@ static void prv_to_nodes(const relay_env_t *e)
         }
         return;
     }
-    /* Every ready node, in turn; each answers with its own addr. */
-    n = central_ready_nodes(ids, ARRAY_SIZE(ids));
-    if (n == 0U)
+    if (e->id == (uint8_t)PROTO_CMD_REC_START_ALL)
     {
-        prv_answer(&s_out, RELAY_ADDR_ALL, e->id, e->seq, RELAY_ST_NO_NODE,
-                   NULL, 0U);
+        prv_start_all(e);
+        return;
     }
-    for (i = 0U; i < n; i++)
-    {
-        st = prv_forward(ids[i], e);
-        if (st != 0U)
-        {
-            prv_answer(&s_out, ids[i], e->id, e->seq, st, NULL, 0U);
-        }
-    }
+    prv_fan_out(e);
 }
 
 static void prv_on_wire(const uint8_t *enc, size_t enc_len, bool have_t,
@@ -615,7 +777,11 @@ static void prv_thread(void *p1, void *p2, void *p3)
     proto_cobs_rx_init(&s_rx, s_rx_buf, sizeof(s_rx_buf));
     for (;;)
     {
-        (void)k_sem_take(&s_rx_sem, K_MSEC(RELAY_TICK_MS));
+        /* 10 ms while a REC_START_ALL check runs (RP-14). */
+        (void)k_sem_take(&s_rx_sem,
+                         K_MSEC(s_sc.active ? RELAY_SC_TICK_MS :
+                                              RELAY_TICK_MS));
+        prv_sc_poll(k_uptime_get_32());
         n = relay_usb_read(chunk, sizeof(chunk));
         while (n > 0U)
         {

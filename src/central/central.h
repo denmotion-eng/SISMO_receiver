@@ -99,6 +99,15 @@ typedef struct
                                     read (polled every 2 s, step R6)     */
 } central_link_info_t;
 
+/** A ready node's clock, as the receiver last read it (R7, RP-14). */
+typedef struct
+{
+    uint8_t  node_id;
+    uint8_t  sync_state;       /**< Node GET_TIME, NT_SYNC_UNKNOWN until read */
+    uint8_t  proto_ver;        /**< GET_VERSION protocol_version, 0 unknown */
+    uint32_t time_answers;     /**< GET_TIME answers read on this link      */
+} central_time_t;
+
 /**
  * @brief  Load the node list from settings, enable Bluetooth and start
  *         scanning for SISMO nodes.
@@ -127,6 +136,16 @@ size_t central_ready_nodes(uint8_t *ids, size_t cap);
 /** The links that exist (connecting, setting up or ready), with a fresh
  *  RSSI for ready links. Not from a Bluetooth callback. @return count. */
 size_t central_links(central_link_info_t *out, size_t cap);
+
+/**
+ * @brief  Read GET_TIME from every ready node now, instead of at its next
+ *         poll (the REC_START_ALL check, RP-14). A request of the receiver's
+ *         own in flight finishes first. Each answer counts in time_answers.
+ */
+void central_time_refresh(void);
+
+/** The ready nodes' clocks, without radio calls. @return count. */
+size_t central_time_view(central_time_t *out, size_t cap);
 
 /** Copy one slot's counters. @return false if the slot is free. */
 bool central_get_stats(uint8_t slot, central_stats_t *stats);

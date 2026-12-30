@@ -158,6 +158,9 @@ typedef struct
     uint8_t                         own_tries;
     bool                            polling;     /* announced: polls run */
     uint8_t                         sync_state;  /* GET_TIME, NT_SYNC_UNKNOWN */
+    uint32_t                        time_answers; /* GET_TIME answers read  */
+    bool                            time_asap;   /* refresh: GET_TIME next */
+    uint8_t                         proto_ver;   /* GET_VERSION, 0 unknown  */
     struct k_work_delayable         own_work;
     /* SYNC_BEACON (R6, method D): one a second, slot x 250 ms past the
      * second. */
@@ -847,7 +850,9 @@ static void prv_own_next(central_link_t *l)
         l->own_step = (l->own_step == CENTRAL_POLL_FIRST) ?
                       (uint8_t)(CENTRAL_POLL_FIRST + 1U) :
                       (uint8_t)CENTRAL_POLL_FIRST;
-        delay_ms = CENTRAL_POLL_MS;
+        /* A refresh asked for (central_time_refresh): GET_TIME at once,
+         * chosen in prv_own_work. */
+        delay_ms = l->time_asap ? 0 : CENTRAL_POLL_MS;
     }
     else
     {
@@ -908,7 +913,14 @@ static void prv_own_work(struct k_work *work)
         }
         return;
     }
+    key = k_spin_lock(&s_lock);
+    if (l->polling && l->time_asap && !l->own_pending)
+    {
+        l->own_step  = (uint8_t)(CENTRAL_POLL_FIRST + 1U);   /* GET_TIME */
+        l->time_asap = false;
+    }
     id = s_own_ids[l->own_step];
+    k_spin_unlock(&s_lock, key);
 
     /* First try: a seq the host has no request with this id in flight
      * with (relay_protocol.md 4.1). Asked outside the lock: the hook
@@ -1106,6 +1118,7 @@ static void prv_own_time(central_link_t *l, const proto_frame_t *f)
     key           = k_spin_lock(&s_lock);
     was           = l->sync_state;
     l->sync_state = ss;
+    l->time_answers++;
     tell          = l->polling && (was != ss);
     k_spin_unlock(&s_lock, key);
     LOG_DBG("node %u: time %lld us, sync_state %u", (unsigned int)l->node_id,
@@ -1154,6 +1167,9 @@ static void prv_own_answer(central_link_t *l, const proto_frame_t *f)
         }
         else
         {
+            key          = k_spin_lock(&s_lock);
+            l->proto_ver = ver.protocol_version;
+            k_spin_unlock(&s_lock, key);
             LOG_INF("node %u: firmware %u.%u.%u-%s (%s), protocol %u, "
                     "max frame %u bytes", (unsigned int)l->node_id,
                     (unsigned int)ver.major, (unsigned int)ver.minor,
@@ -1357,6 +1373,8 @@ static void prv_subscribed(struct bt_conn *conn, uint8_t err,
         l->own_pending = false;
         l->polling     = false;
         l->sync_state  = NT_SYNC_UNKNOWN;
+        l->time_asap   = false;
+        l->proto_ver   = 0U;
         k_spin_unlock(&s_lock, key);
         prv_log_link(l, conn);
         prv_ensure_2m(l, conn);
@@ -1580,6 +1598,8 @@ static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
     l->own_pending = false;
     l->polling     = false;
     l->sync_state  = NT_SYNC_UNKNOWN;
+    l->time_asap   = false;
+    l->proto_ver   = 0U;
     l->stats.ready = false;
     l->subscribed  = 0U;
     k_spin_unlock(&s_lock, key);
@@ -1760,6 +1780,57 @@ size_t central_ready_nodes(uint8_t *ids, size_t cap)
         if (s_links[i].state == LINK_READY)
         {
             ids[n] = s_links[i].node_id;
+            n++;
+        }
+    }
+    k_spin_unlock(&s_lock, key);
+    return n;
+}
+
+void central_time_refresh(void)
+{
+    k_spinlock_key_t key;
+    uint32_t         i;
+    bool             now;
+
+    for (i = 0U; i < NT_SLOTS; i++)
+    {
+        key = k_spin_lock(&s_lock);
+        now = false;
+        if (s_links[i].state == LINK_READY)
+        {
+            /* Before the polls start, GET_TIME is the last setup request
+             * and comes anyway. */
+            s_links[i].time_asap = s_links[i].polling;
+            now = s_links[i].polling && !s_links[i].own_pending;
+        }
+        k_spin_unlock(&s_lock, key);
+        if (now)
+        {
+            (void)k_work_reschedule(&s_links[i].own_work, K_NO_WAIT);
+        }
+    }
+}
+
+size_t central_time_view(central_time_t *out, size_t cap)
+{
+    k_spinlock_key_t key;
+    size_t           n = 0U;
+    uint32_t         i;
+
+    if (out == NULL)
+    {
+        return 0U;
+    }
+    key = k_spin_lock(&s_lock);
+    for (i = 0U; (i < NT_SLOTS) && (n < cap); i++)
+    {
+        if (s_links[i].state == LINK_READY)
+        {
+            out[n].node_id      = s_links[i].node_id;
+            out[n].sync_state   = s_links[i].sync_state;
+            out[n].proto_ver    = s_links[i].proto_ver;
+            out[n].time_answers = s_links[i].time_answers;
             n++;
         }
     }

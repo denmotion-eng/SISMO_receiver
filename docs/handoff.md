@@ -4,8 +4,9 @@
 approved v1 (`docs/relay_protocol.md`); R3 done (BLE central, one node); R4 done (USB
 relay, one node); R5 done on one DK (several nodes; 4 at once still to test); R6 done
 on one DK with node step 9 (time sync: 2.7 µs rms between receiver and node, measured
-with a wire; real GPS and 4 nodes still to test).
-Next: R7.**
+with a wire; real GPS and 4 nodes still to test); R7 done on one DK (scheduled start
+all; 4 nodes still to test).
+Next: R8, with node step 10.**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
@@ -223,6 +224,41 @@ Steps are numbered R1… so they are not confused with the node's steps.
 7. **R7 — Start all.** `REC_START_ALL` with a common future start time to
    every connected node; check on the logs downloaded afterwards that the
    nodes started within the sync target.
+   **Done (2026-12-30, DK node 1, with SISMO_node; design approved by Denis
+   the same day):**
+   - **Node** (SISMO_node, `protocol.md` 5.2, same protocol 2): a future
+     `start_at_us` needs the lock, a non-zero session ID and 10 ms to 60 s
+     of lead, else `NOT_SYNCED` or `BAD_PARAM`. The session is created at
+     once (`start_us` = `start_at_us`), `REC_STATUS` says 2 (waiting), and
+     the recorder drops the samples timed before `start_at_us`, so the first
+     stored sample is the first at or after it. `duration_s` counts from
+     `start_at_us`. `REC_STOP` while waiting cancels and erases the empty
+     session; its ID stays used (the index never reuses IDs).
+   - **Receiver** (RP-14, built): `REC_START_ALL` to 0xFF reads `GET_TIME`
+     from every ready node at once and sends the start only if all are
+     locked, else `NOT_ALL_SYNCED` for each (no answer within 500 ms counts
+     as not locked); skipped with `allow_unsynced`. A start under 200 ms
+     ahead of the receiver clock is refused, `BAD_PARAM` for each node, and
+     again after the check if less than 50 ms is left (so no node is left
+     near its 10 ms minimum, some starting and some refusing).
+     A listed node that is not connected does not block the start (decided
+     by Denis 2026-12-30): SISMO_web alerts the user about it.
+   - **PC tool:** `sismo_dl.py --receiver start --all --id N --in S`;
+     bench script `tools/bench/bench_r7.py` (SISMO_node).
+   **Measured (bench_r7.py, PC clock as GPS, all checks passed):** before
+   the lock, `NOT_ALL_SYNCED` (check 64 ms round trip from the PC); the lock
+   check took 31–111 ms in the receiver; a start 2 s ahead: waiting, then
+   recording at `start_at_us`, closed by its 5 s duration; first block
+   `t0_us` 195 and 204 µs after `start_at_us` (two runs) (one period 312.5 µs nominal),
+   `TIME_SYNCED`, no gap; session `start_us` equal to `start_at_us`.
+   Cancel while waiting: 0 blocks, session gone. Refusals: 100 ms ahead
+   (receiver), 61 s ahead and ID 0 (node). The duration ends about 35 ms
+   late (from a 5 s and a 3 s session: 16,733 and 10,086 samples, so
+   3,324 Hz; estimate). Build: receiver flash 255,468 B, RAM 95,284 B; node
+   app flash 378,112 B, RAM 307,712 B. Host tests: receiver 88, node 104,
+   PC tool 22.
+   **Not tested:** 4 nodes started together (the start spread between nodes
+   is what R7 is for: needs more nodes); real GPS.
 8. **R8 — Bonding, with node step 10 (RD-6).** LE Secure Connections bonding;
    the receiver keeps its bonds in settings. Measure the reconnect time.
 

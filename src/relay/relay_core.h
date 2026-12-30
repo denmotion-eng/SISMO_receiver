@@ -34,6 +34,7 @@ extern "C" {
 #define RELAY_ST_REFUSED        (0x23U)
 #define RELAY_ST_DL_ACTIVE      (0x24U)
 #define RELAY_ST_GPS_NOT_READY  (0x25U)
+#define RELAY_ST_NOT_ALL_SYNCED (0x26U)
 
 /* ---- Receiver commands and events (section 5) -------------------------- */
 
@@ -395,6 +396,80 @@ void relay_dedup_store_payload(relay_dedup_t *d, const uint8_t *pl,
 
 /** The stored payload of the last command; *len 0 if none. */
 const uint8_t *relay_dedup_payload(const relay_dedup_t *d, uint16_t *len);
+
+/* ---- REC_START_ALL to every node (section 4.3, RP-14, step R7) --------- */
+
+/** A future start_at_us must be at least this far ahead of the receiver
+ *  clock (the check below and the fan-out take 30-120 ms; the node itself
+ *  wants 10 ms). */
+#define RELAY_START_MARGIN_US   (200000LL)
+/** After the check: at least this lead left when the start goes out, else
+ *  refused for every node, so no node is left near its 10 ms minimum and
+ *  some start while others refuse. */
+#define RELAY_START_LATE_US     (50000LL)
+/** Longest wait for a fresh GET_TIME from every node. */
+#define RELAY_SC_WAIT_MS        (500U)
+/** First node protocol with time sync (node step 9). */
+#define RELAY_SC_PROTO_SYNC     (2U)
+
+/**
+ * Read REC_START_ALL's start_flags and start_at_us (28 bytes: protocol 1
+ * form, flags 0; 29 bytes: flags at 20).
+ * @return false for another length.
+ */
+bool relay_start_all_parse(const uint8_t *payload, uint16_t len,
+                           uint8_t *flags, int64_t *start_at_us);
+
+/** True if a future start is less than RELAY_START_MARGIN_US ahead of
+ *  utc_now_us (start_at_us 0, start now, never is). */
+bool relay_start_too_soon(int64_t start_at_us, int64_t utc_now_us);
+
+/** True if, after the check, a future start has less than
+ *  RELAY_START_LATE_US left (start_at_us 0 never has). */
+bool relay_start_too_late(int64_t start_at_us, int64_t utc_now_us);
+
+/** A ready node's clock as the central last read it. */
+typedef struct
+{
+    uint8_t  node_id;
+    uint8_t  sync_state;
+    uint8_t  proto_ver;     /**< 0 unknown: checked like a new node */
+    uint32_t time_answers;  /**< GET_TIME answers read on the link  */
+} relay_sc_node_t;
+
+/** The check before a REC_START_ALL to 0xFF. */
+typedef struct
+{
+    bool     active;
+    uint8_t  n;
+    uint8_t  node_id[RELAY_MAX_NODES];
+    uint32_t answers[RELAY_MAX_NODES];
+    uint32_t t0_ms;
+} relay_sc_t;
+
+typedef enum
+{
+    RELAY_SC_WAIT   = 0,   /* a fresh answer is still missing    */
+    RELAY_SC_GO     = 1,   /* every checked node is locked       */
+    RELAY_SC_REFUSE = 2    /* one is not, or no answer in time   */
+} relay_sc_result_t;
+
+/**
+ * Start the check: remember the ready nodes with time sync (protocol 2 or
+ * not known yet) and their answer counts, before asking each for GET_TIME.
+ */
+void relay_sc_begin(relay_sc_t *sc, const relay_sc_node_t *v, size_t n,
+                    uint32_t now_ms);
+
+/**
+ * With the nodes ready now: a node is fresh once its answer count moved.
+ * REFUSE as soon as a fresh node is not locked, or at RELAY_SC_WAIT_MS with
+ * one not fresh; GO when every node still ready is fresh and locked. A node
+ * that left meanwhile is not waited for (a missing node does not block the
+ * start, RP-14). Clears active unless WAIT.
+ */
+relay_sc_result_t relay_sc_step(relay_sc_t *sc, const relay_sc_node_t *v,
+                                size_t n, uint32_t now_ms);
 
 #ifdef __cplusplus
 }

@@ -144,13 +144,26 @@ comes back with its own `addr` (**RP-3**).
   `NOT_ALL_SYNCED` (0x26), so the host gets the usual one response per node and knows that none
   started. The host then shows which nodes are not locked (`sync_state` in `R_GET_STATUS`).
   - The check adds one or two connection intervals (30–60 ms) before the start; the host picks
-    `start_at_us` with that margin.
+    `start_at_us` with that margin. Built in R7 (2026-12-30): the receiver asks each ready node
+    for `GET_TIME` at once (a poll already in flight finishes first) and waits up to 500 ms for
+    one answer from each; no answer in time counts as not locked. Measured on one DK node:
+    31–111 ms.
+  - A future `start_at_us` less than 200 ms ahead of the receiver clock is refused before the
+    check, `BAD_PARAM` (0x03) for each ready node, nothing sent (R7; skipped while the receiver
+    clock is not set). After the check the receiver looks again: with less than 50 ms left it
+    sends nothing and answers `BAD_PARAM` for each, so no node is left near its own minimum,
+    some starting and some refusing. The node itself wants 10 ms to 60 s (node `protocol.md` 5.2). Hosts
+    should give 1 s or more: with 4 nodes the check can take longer than with one.
+  - With `allow_unsynced` there is no check, but a future `start_at_us` still needs each node
+    locked (the node answers `NOT_SYNCED`).
   - A node that drops between the check and the start still answers for itself (`NOT_SYNCED` or
     `NODE_LOST`): the check narrows the window, the node's own check stays the backstop.
   - Applies to nodes whose protocol has time sync (node step 9, from `GET_VERSION`); until then
     the fan-out is as before.
   - "Every ready node" is the nodes connected and ready now. A node in the list that is not
-    connected does not stop the start (open, see section 10).
+    connected does not stop the start (decided by Denis 2026-12-30): the host warns the user
+    which listed node is missing (SISMO_web, from the node list and `R_GET_STATUS`), and the
+    session starts on the nodes that are there.
 - **One frame must never erase, update or renumber every node at once.** These commands to 0xFF
   are answered once, with `addr` 0xFF and `RELAY_REFUSED`, and nothing is sent to any node:
 
@@ -577,8 +590,9 @@ Also decided:
 | RP-13 | When GPS time is good enough for the clock | The receiver checks it: `R_SET_TIME` modes 0 and 1 carry NAV-PVT `fixType`, `numSV`, `tAcc`, the `validDate`, `validTime`, `fullyResolved` and `gnssFixOK` flags, and NAV-TIMEUTC `validUTC`. Graded good (≥ 6 satellites, `tAcc` ≤ 1 µs) or usable (≥ 4, ≤ 10 µs), both needing all flags and a 3D fix. First step only after `M` (10) good samples in a row (`GPS_NOT_READY` otherwise); not usable samples are never applied and count as GPS lost; leaving GPS lost needs `M` good again. Starting values, set in R6 (section 7) |
 | RP-14 | Locking 4 nodes, and starting them together | Each node locks on its own link; the receiver reads every ready node's `GET_TIME` every 2 s and reports `sync_state` per node (`R_GET_STATUS` node entry, `R_NODE_STATE`). `REC_START_ALL` to 0xFF starts every ready node or none: without `allow_unsynced`, the receiver checks with a fresh `GET_TIME` that all are locked, else sends nothing and answers `NOT_ALL_SYNCED` for each (section 4.3). `R_NODE_STATE` grows by one byte, so `relay_protocol_version` 2 |
 
-**Open (RP-14):** whether `REC_START_ALL` should also refuse when a node in the node list (RP-4)
-is not connected, so a session never starts with a wheel missing.
+**Closed (RP-14, decided by Denis 2026-12-30):** a node in the node list (RP-4) that is not
+connected does not stop `REC_START_ALL`; the session starts on the ready nodes and SISMO_web
+alerts the user about the missing node, nothing more (section 4.3).
 
 **Node protocol changes needed (to propose in SISMO_node, with node step 9):** a way for the
 receiver to tell the nodes to drop their sync after a step (`epoch` in `SYNC_BEACON`, section 7),

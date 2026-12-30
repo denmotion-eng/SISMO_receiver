@@ -670,3 +670,126 @@ const uint8_t *relay_dedup_payload(const relay_dedup_t *d, uint16_t *len)
     *len = d->pl_len;
     return d->pl;
 }
+
+/* ---- REC_START_ALL to every node (section 4.3, RP-14) ------------------ */
+
+bool relay_start_all_parse(const uint8_t *payload, uint16_t len,
+                           uint8_t *flags, int64_t *start_at_us)
+{
+    bool ok = true;
+
+    if ((payload == NULL) || (flags == NULL) || (start_at_us == NULL))
+    {
+        return false;
+    }
+    if (len == 29U)
+    {
+        *flags       = payload[20];
+        *start_at_us = le_get_i64(&payload[21]);
+    }
+    else if (len == 28U)
+    {
+        *flags       = 0U;
+        *start_at_us = le_get_i64(&payload[20]);
+    }
+    else
+    {
+        ok = false;
+    }
+    return ok;
+}
+
+bool relay_start_too_soon(int64_t start_at_us, int64_t utc_now_us)
+{
+    return (start_at_us != 0) &&
+           ((start_at_us - utc_now_us) < RELAY_START_MARGIN_US);
+}
+
+bool relay_start_too_late(int64_t start_at_us, int64_t utc_now_us)
+{
+    return (start_at_us != 0) &&
+           ((start_at_us - utc_now_us) < RELAY_START_LATE_US);
+}
+
+static const relay_sc_node_t *prv_sc_find(const relay_sc_node_t *v, size_t n,
+                                          uint8_t node_id)
+{
+    size_t i;
+
+    for (i = 0U; i < n; i++)
+    {
+        if (v[i].node_id == node_id)
+        {
+            return &v[i];
+        }
+    }
+    return NULL;
+}
+
+void relay_sc_begin(relay_sc_t *sc, const relay_sc_node_t *v, size_t n,
+                    uint32_t now_ms)
+{
+    size_t i;
+
+    if (sc == NULL)
+    {
+        return;
+    }
+    (void)memset(sc, 0, sizeof(*sc));
+    sc->active = true;
+    sc->t0_ms  = now_ms;
+    for (i = 0U; (v != NULL) && (i < n) && (sc->n < RELAY_MAX_NODES); i++)
+    {
+        if ((v[i].proto_ver == 0U) ||
+            (v[i].proto_ver >= RELAY_SC_PROTO_SYNC))
+        {
+            sc->node_id[sc->n] = v[i].node_id;
+            sc->answers[sc->n] = v[i].time_answers;
+            sc->n++;
+        }
+    }
+}
+
+relay_sc_result_t relay_sc_step(relay_sc_t *sc, const relay_sc_node_t *v,
+                                size_t n, uint32_t now_ms)
+{
+    const relay_sc_node_t *p;
+    relay_sc_result_t      res = RELAY_SC_GO;
+    bool                   missing = false;
+    uint8_t                i;
+
+    if ((sc == NULL) || !sc->active)
+    {
+        return RELAY_SC_REFUSE;
+    }
+    for (i = 0U; (i < sc->n) && (res == RELAY_SC_GO); i++)
+    {
+        p = (v != NULL) ? prv_sc_find(v, n, sc->node_id[i]) : NULL;
+        if (p == NULL)
+        {
+            /* gone: not waited for */
+        }
+        else if (p->time_answers == sc->answers[i])
+        {
+            missing = true;
+        }
+        else if (p->sync_state != PROTO_SYNC_LOCKED)
+        {
+            res = RELAY_SC_REFUSE;
+        }
+        else
+        {
+            /* fresh and locked */
+        }
+    }
+    if ((res == RELAY_SC_GO) && missing)
+    {
+        res = ((now_ms - sc->t0_ms) >= RELAY_SC_WAIT_MS) ? RELAY_SC_REFUSE :
+                                                           RELAY_SC_WAIT;
+    }
+    if (res != RELAY_SC_WAIT)
+    {
+        sc->active = false;
+    }
+    return res;
+}
