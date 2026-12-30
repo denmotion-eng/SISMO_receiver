@@ -401,8 +401,13 @@ uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
     {
         return 0U;
     }
-    need = 4U + ((size_t)st->count * RELAY_NODE_ENTRY_LEN) +
-           ((size_t)st->dup_count * RELAY_DUP_ENTRY_LEN);
+    if (st->last_len > sizeof(st->last))
+    {
+        return 0U;
+    }
+    need = 5U + ((size_t)st->count * RELAY_NODE_ENTRY_LEN) +
+           ((size_t)st->dup_count * RELAY_DUP_ENTRY_LEN) +
+           (size_t)st->last_len;
     if (cap < need)
     {
         return 0U;
@@ -440,6 +445,10 @@ uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
         out[o + 7U] = st->dup[i].bt_addr_type;
         o += RELAY_DUP_ENTRY_LEN;
     }
+    out[o] = st->last_len;
+    o++;
+    (void)memcpy(&out[o], st->last, st->last_len);
+    o += st->last_len;
     return (uint16_t)o;
 }
 
@@ -792,4 +801,147 @@ relay_sc_result_t relay_sc_step(relay_sc_t *sc, const relay_sc_node_t *v,
         sc->active = false;
     }
     return res;
+}
+
+/* ---- Start-all result (section 5.1, step R7) ------------------------- */
+
+void relay_sr_begin(relay_sr_t *sr, uint8_t seq, uint32_t session_id,
+                    int64_t start_at_us, const uint8_t *ids, size_t n,
+                    uint32_t now_ms)
+{
+    size_t i;
+
+    if (sr == NULL)
+    {
+        return;
+    }
+    (void)memset(sr, 0, sizeof(*sr));
+    sr->active      = true;
+    sr->seq         = seq;
+    sr->session_id  = session_id;
+    sr->start_at_us = start_at_us;
+    sr->t0_ms       = now_ms;
+    for (i = 0U; (ids != NULL) && (i < n) && (sr->n < RELAY_MAX_NODES); i++)
+    {
+        sr->node_id[sr->n] = ids[i];
+        sr->status[sr->n]  = RELAY_SR_NO_ANSWER;
+        sr->n++;
+    }
+}
+
+bool relay_sr_note(relay_sr_t *sr, uint8_t node_id, uint8_t seq,
+                   uint8_t status)
+{
+    uint8_t i;
+
+    if ((sr == NULL) || !sr->active || (seq != sr->seq))
+    {
+        return false;
+    }
+    for (i = 0U; i < sr->n; i++)
+    {
+        if (sr->node_id[i] == node_id)
+        {
+            if (sr->status[i] == RELAY_SR_NO_ANSWER)
+            {
+                sr->status[i] = status;
+            }
+            return true;
+        }
+    }
+    if (sr->n < RELAY_MAX_NODES)
+    {
+        sr->node_id[sr->n] = node_id;
+        sr->status[sr->n]  = status;
+        sr->n++;
+    }
+    return true;
+}
+
+bool relay_sr_complete(const relay_sr_t *sr, uint32_t now_ms)
+{
+    uint8_t i;
+    bool    all = true;
+
+    if ((sr == NULL) || !sr->active)
+    {
+        return false;
+    }
+    for (i = 0U; i < sr->n; i++)
+    {
+        if (sr->status[i] == RELAY_SR_NO_ANSWER)
+        {
+            all = false;
+        }
+    }
+    return all || ((now_ms - sr->t0_ms) >= RELAY_SR_WAIT_MS);
+}
+
+uint8_t relay_sr_outcome(const relay_sr_t *sr)
+{
+    uint8_t i;
+    uint8_t ok      = 0U;
+    uint8_t refused = 0U;
+    uint8_t missing = 0U;
+    uint8_t out;
+
+    if (sr == NULL)
+    {
+        return RELAY_SR_NONE;
+    }
+    for (i = 0U; i < sr->n; i++)
+    {
+        if (sr->status[i] == RELAY_SR_NO_ANSWER)
+        {
+            missing++;
+        }
+        else if (sr->status[i] == (uint8_t)PROTO_ST_OK)
+        {
+            ok++;
+        }
+        else
+        {
+            refused++;
+        }
+    }
+    if (missing > 0U)
+    {
+        out = RELAY_SR_INCOMPLETE;
+    }
+    else if ((ok > 0U) && (refused > 0U))
+    {
+        out = RELAY_SR_SPLIT;
+    }
+    else if (ok > 0U)
+    {
+        out = RELAY_SR_ALL;
+    }
+    else
+    {
+        out = RELAY_SR_NONE;
+    }
+    return out;
+}
+
+uint16_t relay_pack_start_result(const relay_sr_t *sr, uint8_t *out)
+{
+    uint8_t i;
+    size_t  o = 15U;
+
+    if ((sr == NULL) || (out == NULL) || (sr->n > RELAY_MAX_NODES))
+    {
+        return 0U;
+    }
+    out[0] = sr->seq;
+    le_put_u32(&out[1], sr->session_id);
+    le_put_i64(&out[5], sr->start_at_us);
+    out[13] = relay_sr_outcome(sr);
+    out[14] = sr->n;
+    for (i = 0U; i < sr->n; i++)
+    {
+        out[o]      = sr->node_id[i];
+        out[o + 1U] = sr->status[i];
+        o += 2U;
+    }
+    return (uint16_t)o;
 }

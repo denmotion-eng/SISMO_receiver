@@ -241,6 +241,13 @@ Steps are numbered R1… so they are not confused with the node's steps.
      ahead of the receiver clock is refused, `BAD_PARAM` for each node, and
      again after the check if less than 50 ms is left (so no node is left
      near its 10 ms minimum, some starting and some refusing).
+   - **Start result** (RP-15, relay protocol 3, decided by Denis 2026-12-30):
+     after each `REC_START_ALL` to 0xFF the receiver sends `R_START_RESULT`
+     with every node's answer and an outcome (all started, none, split,
+     incomplete), and keeps the last one in `R_GET_STATUS`, so SISMO_web can
+     show a split start. While the receiver clock is not set, the start is
+     refused with `NO_CLOCK` (a node may still hold a lock from an earlier
+     receiver boot), except a start now with `allow_unsynced` (RP-12).
      A listed node that is not connected does not block the start (decided
      by Denis 2026-12-30): SISMO_web alerts the user about it.
    - **PC tool:** `sismo_dl.py --receiver start --all --id N --in S`;
@@ -249,14 +256,17 @@ Steps are numbered R1… so they are not confused with the node's steps.
    the lock, `NOT_ALL_SYNCED` (check 64 ms round trip from the PC); the lock
    check took 31–111 ms in the receiver; a start 2 s ahead: waiting, then
    recording at `start_at_us`, closed by its 5 s duration; first block
-   `t0_us` 195 and 204 µs after `start_at_us` (two runs) (one period 312.5 µs nominal),
+   `t0_us` 195, 204 and 27 µs after `start_at_us` (three runs) (one period 312.5 µs nominal),
    `TIME_SYNCED`, no gap; session `start_us` equal to `start_at_us`.
    Cancel while waiting: 0 blocks, session gone. Refusals: 100 ms ahead
-   (receiver), 61 s ahead and ID 0 (node). The duration ends about 35 ms
+   (receiver), 61 s ahead and ID 0 (node). Every start-all got its
+   `R_START_RESULT` (outcome 0 when accepted, 1 when refused); right after a
+   receiver reboot, with the node still locked from before, `NO_CLOCK`.
+   A split start is host-tested only (it needs two nodes). The duration ends about 35 ms
    late (from a 5 s and a 3 s session: 16,733 and 10,086 samples, so
-   3,324 Hz; estimate). Build: receiver flash 255,468 B, RAM 95,284 B; node
-   app flash 378,112 B, RAM 307,712 B. Host tests: receiver 88, node 104,
-   PC tool 22.
+   3,324 Hz; estimate). Build: receiver flash 256,540 B, RAM 95,348 B; node
+   app flash 378,112 B, RAM 307,712 B. Host tests: receiver 92, node 104,
+   PC tool 24.
    **Not tested:** 4 nodes started together (the start spread between nodes
    is what R7 is for: needs more nodes); real GPS.
 8. **R8 — Bonding, with node step 10 (RD-6).** LE Secure Connections bonding;

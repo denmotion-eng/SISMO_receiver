@@ -4,7 +4,8 @@ Status: **approved v1** (step R2, decisions by Denis 2026-12-23; RP-3 and RP-5 w
 RP-9 to RP-12 added the same day; RP-13, GPS quality in `R_SET_TIME`, added 2026-12-28 in R6.
 `R_SET_TIME` and `R_GET_TIME` answered `UNSUPPORTED` until then; RP-14, per-node `sync_state` and
 the all-or-none `REC_START_ALL`, added the same day. `R_NODE_STATE` grows by one byte, so
-`relay_protocol_version` becomes 2 with R6).
+`relay_protocol_version` becomes 2 with R6). RP-15 (R7, 2026-12-30): `R_START_RESULT`, the last
+start-all in `R_GET_STATUS` and `NO_CLOCK`, so `relay_protocol_version` 3).
 Implementation starts in step R4. The decisions **RP-n** are listed in section 10. The clock
 details (section 7) are designed in R6 with node step 9.
 
@@ -92,6 +93,7 @@ higher, so the host can always tell who answered.
 | 0x24 | `DOWNLOAD_ACTIVE` | A node address | `SESS_READ` while another node is downloading through the receiver (section 4.4) |
 | 0x25 | `GPS_NOT_READY` | `R_SET_TIME` mode 0 | The GPS quality check has not passed long enough for a first step (section 7, GPS quality) |
 | 0x26 | `NOT_ALL_SYNCED` | `REC_START_ALL` to 0xFF | Not every ready node is locked to the receiver clock: nothing was sent to any node (section 4.3, RP-14) |
+| 0x27 | `NO_CLOCK` | `REC_START_ALL` to 0xFF | The receiver clock is not set: nothing was sent to any node. Only a start now with `allow_unsynced` goes through (RP-12, RP-15) |
 
 A response the receiver makes on a node's behalf carries that node's `addr` and the request's `id`
 and `seq`, and no payload. **Every request gets exactly one response**, from the node or from the
@@ -149,8 +151,9 @@ comes back with its own `addr` (**RP-3**).
     one answer from each; no answer in time counts as not locked. Measured on one DK node:
     31–111 ms.
   - A future `start_at_us` less than 200 ms ahead of the receiver clock is refused before the
-    check, `BAD_PARAM` (0x03) for each ready node, nothing sent (R7; skipped while the receiver
-    clock is not set). After the check the receiver looks again: with less than 50 ms left it
+    check, `BAD_PARAM` (0x03) for each ready node, nothing sent (R7). While the receiver clock
+    is not set, the start is refused with `NO_CLOCK` for each node, except a start now with
+    `allow_unsynced` (RP-15). After the check the receiver looks again: with less than 50 ms left it
     sends nothing and answers `BAD_PARAM` for each, so no node is left near its own minimum,
     some starting and some refusing. The node itself wants 10 ms to 60 s (node `protocol.md` 5.2). Hosts
     should give 1 s or more: with 4 nodes the check can take longer than with one.
@@ -164,6 +167,8 @@ comes back with its own `addr` (**RP-3**).
     connected does not stop the start (decided by Denis 2026-12-30): the host warns the user
     which listed node is missing (SISMO_web, from the node list and `R_GET_STATUS`), and the
     session starts on the nodes that are there.
+  - Whatever happens, the receiver then sends one `R_START_RESULT` (section 5.1): which nodes
+    started, and whether the start split (some started, some refused) or is incomplete (RP-15).
 - **One frame must never erase, update or renumber every node at once.** These commands to 0xFF
   are answered once, with `addr` 0xFF and `RELAY_REFUSED`, and nothing is sent to any node:
 
@@ -228,7 +233,10 @@ receiver: 65), u8
 
 **`R_GET_STATUS`** response: u8 `clock_state` (as `R_GET_TIME`), u8 `scanning`, u8 `count`, then
 `count` node entries of 26 bytes, one per connected or connecting node, then u8 `dup_count` and
-`dup_count` duplicate entries of 8 bytes (below). At most 4 + 4 entries: 140 bytes.
+`dup_count` duplicate entries of 8 bytes (below), then u8 `last_len` and the last start-all:
+u32 `age_ms` (since its `R_START_RESULT`) and that event's payload, `last_len` bytes in all, 0 if
+there was none since boot (relay protocol 3, RP-15). At most 4 + 4 entries and 4 nodes in the
+last start-all: 168 bytes. A host that reconnects reads there whether the last start split.
 
 Node entry:
 
@@ -295,6 +303,7 @@ in R4 (the `XIAO-SENSE` drive appears).
 | --- | --- | --- |
 | 0xF0 | `R_NODE_STATE` | u8 `node_id`, u8 `slot`, u8 `link_state` (0 down, 2 ready), u8 `reason` (HCI disconnect reason when down, else 0), u8 `wheel`, u8 `sync_state` (as in `R_GET_STATUS`). Sent when a link goes ready or down, and when a ready node's `sync_state` changes (RP-14) |
 | 0xF1 | `R_SCAN_RESULT` | u8[6] `bt_addr`, u8 `bt_addr_type`, i8 `rssi_dbm`, u8 `node_id` (0 if the name is `SISMO`), u8 `flags` (bit 0 connected, bit 1 in the node list, bit 2 duplicate `node_id`), char[16] `name` |
+| 0xF2 | `R_START_RESULT` | u8 `req_seq` (the host's `REC_START_ALL` `seq`), u32 `session_id`, i64 `start_at_us`, u8 `outcome`, u8 `count`, then `count` × (u8 `node_id`, u8 `status`). Sent once per `REC_START_ALL` to 0xFF, after every node's answer (the node's or the receiver's on its behalf) or after 2 s. `status` is that answer's status, 0xFF if none came. `outcome`: 0 every node started; 1 none started (every node answered, none OK); 2 split: some started, some refused; 3 incomplete: a node never answered, so whether it started is not known. The host shows 2 and 3 to the user, with the nodes that did not start; the receiver does not stop the ones that did (RP-15) |
 
 `seq` counts each event stream from 0 at boot, as for the node's events.
 
@@ -589,6 +598,12 @@ Also decided:
 | --- | --- | --- |
 | RP-13 | When GPS time is good enough for the clock | The receiver checks it: `R_SET_TIME` modes 0 and 1 carry NAV-PVT `fixType`, `numSV`, `tAcc`, the `validDate`, `validTime`, `fullyResolved` and `gnssFixOK` flags, and NAV-TIMEUTC `validUTC`. Graded good (≥ 6 satellites, `tAcc` ≤ 1 µs) or usable (≥ 4, ≤ 10 µs), both needing all flags and a 3D fix. First step only after `M` (10) good samples in a row (`GPS_NOT_READY` otherwise); not usable samples are never applied and count as GPS lost; leaving GPS lost needs `M` good again. Starting values, set in R6 (section 7) |
 | RP-14 | Locking 4 nodes, and starting them together | Each node locks on its own link; the receiver reads every ready node's `GET_TIME` every 2 s and reports `sync_state` per node (`R_GET_STATUS` node entry, `R_NODE_STATE`). `REC_START_ALL` to 0xFF starts every ready node or none: without `allow_unsynced`, the receiver checks with a fresh `GET_TIME` that all are locked, else sends nothing and answers `NOT_ALL_SYNCED` for each (section 4.3). `R_NODE_STATE` grows by one byte, so `relay_protocol_version` 2 |
+
+**Decided 2026-12-30 (R7):**
+
+| # | Question | Decision |
+| --- | --- | --- |
+| RP-15 | Seeing a start-all that split, and starts without the receiver clock | `R_START_RESULT` (section 5.1) after each `REC_START_ALL` to 0xFF, and the last one in `R_GET_STATUS`, so SISMO_web can show which nodes started and which refused. Another `REC_START_ALL` to 0xFF before it is answered `RELAY_FULL` once with `addr` 0xFF, and has no result. While the receiver clock is not set, `REC_START_ALL` to 0xFF is answered `NO_CLOCK` for each node, except a start now with `allow_unsynced` (RP-12): a node may still hold a lock from an earlier receiver boot. `relay_protocol_version` 3 |
 
 **Closed (RP-14, decided by Denis 2026-12-30):** a node in the node list (RP-4) that is not
 connected does not stop `REC_START_ALL`; the session starts on the ready nodes and SISMO_web

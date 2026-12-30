@@ -35,6 +35,7 @@ extern "C" {
 #define RELAY_ST_DL_ACTIVE      (0x24U)
 #define RELAY_ST_GPS_NOT_READY  (0x25U)
 #define RELAY_ST_NOT_ALL_SYNCED (0x26U)
+#define RELAY_ST_NO_CLOCK       (0x27U)
 
 /* ---- Receiver commands and events (section 5) -------------------------- */
 
@@ -50,10 +51,13 @@ extern "C" {
 
 #define RELAY_EVT_R_NODE_STATE  (0xF0U)
 #define RELAY_EVT_R_SCAN_RESULT (0xF1U)
+#define RELAY_EVT_R_START_RESULT (0xF2U)
 
 /* 2 from R6: R_SET_TIME with GPS quality, R_GET_TIME, sync_state in
  * R_GET_STATUS and R_NODE_STATE (6 bytes). */
-#define RELAY_PROTOCOL_VERSION  (2U)
+/* 3 from R7: R_START_RESULT, the last start-all in R_GET_STATUS,
+ * NO_CLOCK. */
+#define RELAY_PROTOCOL_VERSION  (3U)
 
 /* ---- Sizes (section 2.2) ----------------------------------------------- */
 
@@ -253,6 +257,10 @@ typedef struct
     relay_node_entry_t        node[RELAY_MAX_NODES];
     uint8_t                   dup_count;
     relay_dup_entry_t         dup[RELAY_MAX_DUPS];
+    /** Last start-all (R7): u32 age_ms then the R_START_RESULT payload;
+     *  last_len 0 if none since boot. */
+    uint8_t                   last_len;
+    uint8_t                   last[4U + 15U + (2U * RELAY_MAX_NODES)];
 } relay_status_t;
 
 /**
@@ -470,6 +478,54 @@ void relay_sc_begin(relay_sc_t *sc, const relay_sc_node_t *v, size_t n,
  */
 relay_sc_result_t relay_sc_step(relay_sc_t *sc, const relay_sc_node_t *v,
                                 size_t n, uint32_t now_ms);
+
+/* ---- Start-all result (section 5.1, step R7) ------------------------- */
+
+/** Longest wait for every node's answer to a REC_START_ALL to 0xFF. */
+#define RELAY_SR_WAIT_MS        (2000U)
+/** A node's status in R_START_RESULT when it never answered. */
+#define RELAY_SR_NO_ANSWER      (0xFFU)
+/** R_START_RESULT outcome. */
+#define RELAY_SR_ALL            (0U)   /* every node started              */
+#define RELAY_SR_NONE           (1U)   /* every node answered, none OK    */
+#define RELAY_SR_SPLIT          (2U)   /* some started, some refused      */
+#define RELAY_SR_INCOMPLETE     (3U)   /* a node never answered: unknown  */
+/** R_START_RESULT payload: 15 bytes + 2 per node. */
+#define RELAY_START_RESULT_MAX  (15U + (2U * RELAY_MAX_NODES))
+
+typedef struct
+{
+    bool     active;      /**< Waiting for answers                    */
+    uint8_t  seq;         /**< The host request's seq                 */
+    uint32_t session_id;
+    int64_t  start_at_us;
+    uint8_t  n;
+    uint8_t  node_id[RELAY_MAX_NODES];
+    uint8_t  status[RELAY_MAX_NODES];
+    uint32_t t0_ms;
+} relay_sr_t;
+
+/** A REC_START_ALL to 0xFF taken: the ready nodes that will answer. */
+void relay_sr_begin(relay_sr_t *sr, uint8_t seq, uint32_t session_id,
+                    int64_t start_at_us, const uint8_t *ids, size_t n,
+                    uint32_t now_ms);
+
+/**
+ * A REC_START_ALL answer for a node (from the node or the receiver). A
+ * node not in the list is added while there is room; a second answer for
+ * a node is ignored. @return true if taken (active and seq matches).
+ */
+bool relay_sr_note(relay_sr_t *sr, uint8_t node_id, uint8_t seq,
+                   uint8_t status);
+
+/** True when active and every node answered, or RELAY_SR_WAIT_MS passed. */
+bool relay_sr_complete(const relay_sr_t *sr, uint32_t now_ms);
+
+/** ALL, NONE, SPLIT or INCOMPLETE from the answers so far. */
+uint8_t relay_sr_outcome(const relay_sr_t *sr);
+
+/** Pack R_START_RESULT. @return length (15 + 2 n). */
+uint16_t relay_pack_start_result(const relay_sr_t *sr, uint8_t *out);
 
 #ifdef __cplusplus
 }

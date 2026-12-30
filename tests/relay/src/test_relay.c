@@ -378,7 +378,7 @@ ZTEST(payloads, test_version)
 ZTEST(payloads, test_status)
 {
     relay_status_t st;
-    uint8_t        out[160];
+    uint8_t        out[192];
     const uint8_t *n = &out[3];
 
     (void)memset(&st, 0, sizeof(st));
@@ -404,7 +404,7 @@ ZTEST(payloads, test_status)
     st.dup[0].bt_addr_type = 1U;
 
     zassert_equal(relay_pack_status(&st, out, sizeof(out)),
-                  3U + 26U + 1U + 8U, "length");
+                  3U + 26U + 1U + 8U + 1U, "length");
     zassert_equal(out[1], 1U, "scanning");
     zassert_equal(out[2], 1U, "count");
     zassert_equal(n[1], 1U, "node_id");
@@ -424,12 +424,15 @@ ZTEST(payloads, test_status)
     zassert_equal(out[30], 1U, "dup node_id");
     zassert_equal(out[31], 0xAAU, "dup addr");
     zassert_equal(out[37], 1U, "dup type");
+    zassert_equal(out[38], 0U, "no last start-all");
 
-    /* All entries: 140 bytes, as section 5 says. */
+    /* All entries and a last start-all of 4 nodes: 141 + 27 bytes. */
     st.count     = 4U;
     st.dup_count = 4U;
-    zassert_equal(relay_pack_status(&st, out, sizeof(out)), 140U, "max");
-    zassert_equal(relay_pack_status(&st, out, 139U), 0U, "too small");
+    st.last_len  = (uint8_t)sizeof(st.last);
+    zassert_equal(sizeof(st.last), 27U, "");
+    zassert_equal(relay_pack_status(&st, out, sizeof(out)), 168U, "max");
+    zassert_equal(relay_pack_status(&st, out, 167U), 0U, "too small");
     st.count = 5U;
     zassert_equal(relay_pack_status(&st, out, sizeof(out)), 0U, "5 nodes");
 }
@@ -779,4 +782,94 @@ ZTEST(start_all, test_gone_and_old_nodes)
     /* node 3 left: only nodes 1 and 2 are ready now */
     zassert_equal(relay_sc_step(&sc, v, 2U, 40U), RELAY_SC_GO,
                   "node 3 gone, node 1 fresh and locked, node 2 unchecked");
+}
+
+/* ---- R_START_RESULT (section 5.1, step R7) ----------------------------- */
+
+ZTEST_SUITE(start_result, NULL, NULL, NULL, NULL, NULL);
+
+static const uint8_t g_ids3[] = { 1U, 2U, 3U };
+
+ZTEST(start_result, test_all_started)
+{
+    relay_sr_t sr;
+    uint8_t    out[RELAY_START_RESULT_MAX];
+
+    relay_sr_begin(&sr, 9U, 31U, 1700000002000000LL, g_ids3, 3U, 100U);
+    zassert_false(relay_sr_complete(&sr, 100U), "");
+    zassert_false(relay_sr_note(&sr, 1U, 8U, 0U), "other seq");
+    zassert_true(relay_sr_note(&sr, 1U, 9U, 0U), "");
+    zassert_true(relay_sr_note(&sr, 3U, 9U, 0U), "");
+    zassert_false(relay_sr_complete(&sr, 200U), "node 2 missing");
+    zassert_equal(relay_sr_outcome(&sr), RELAY_SR_INCOMPLETE, "");
+    zassert_true(relay_sr_note(&sr, 2U, 9U, 0U), "");
+    zassert_true(relay_sr_complete(&sr, 210U), "");
+    zassert_equal(relay_sr_outcome(&sr), RELAY_SR_ALL, "");
+
+    zassert_equal(relay_pack_start_result(&sr, out), 21U, "15 + 2 x 3");
+    zassert_equal(out[0], 9U, "seq");
+    zassert_equal(le_get_u32(&out[1]), 31U, "session");
+    zassert_equal(le_get_i64(&out[5]), 1700000002000000LL, "start_at");
+    zassert_equal(out[13], RELAY_SR_ALL, "outcome");
+    zassert_equal(out[14], 3U, "count");
+    zassert_equal(out[15], 1U, "");
+    zassert_equal(out[16], 0U, "");
+    zassert_equal(out[19], 3U, "");
+}
+
+/* Some started, some refused: SPLIT, the case the web page must show. A
+ * second answer for a node does not overwrite the first. */
+ZTEST(start_result, test_split)
+{
+    relay_sr_t sr;
+
+    relay_sr_begin(&sr, 1U, 5U, 0, g_ids3, 3U, 0U);
+    (void)relay_sr_note(&sr, 1U, 1U, 0U);
+    (void)relay_sr_note(&sr, 2U, 1U, PROTO_ST_BAD_PARAM);
+    (void)relay_sr_note(&sr, 2U, 1U, 0U);
+    (void)relay_sr_note(&sr, 3U, 1U, RELAY_ST_NODE_LOST);
+    zassert_true(relay_sr_complete(&sr, 50U), "");
+    zassert_equal(sr.status[1], PROTO_ST_BAD_PARAM, "first answer kept");
+    zassert_equal(relay_sr_outcome(&sr), RELAY_SR_SPLIT, "");
+}
+
+ZTEST(start_result, test_none_and_timeout)
+{
+    relay_sr_t sr;
+    uint8_t    out[RELAY_START_RESULT_MAX];
+
+    relay_sr_begin(&sr, 2U, 5U, 0, g_ids3, 2U, 0xFFFFF000U);
+    (void)relay_sr_note(&sr, 1U, 2U, RELAY_ST_NOT_ALL_SYNCED);
+    (void)relay_sr_note(&sr, 2U, 2U, RELAY_ST_NOT_ALL_SYNCED);
+    zassert_equal(relay_sr_outcome(&sr), RELAY_SR_NONE, "");
+
+    relay_sr_begin(&sr, 2U, 5U, 0, g_ids3, 2U, 0xFFFFF000U);
+    (void)relay_sr_note(&sr, 1U, 2U, 0U);
+    zassert_false(relay_sr_complete(&sr, 0xFFFFF000U + RELAY_SR_WAIT_MS - 1U),
+                  "");
+    zassert_true(relay_sr_complete(&sr, 0xFFFFF000U + RELAY_SR_WAIT_MS),
+                 "2 s, across the wrap");
+    zassert_equal(relay_sr_outcome(&sr), RELAY_SR_INCOMPLETE,
+                  "node 2 may or may not have started");
+    zassert_equal(relay_pack_start_result(&sr, out), 19U, "");
+    zassert_equal(out[18], RELAY_SR_NO_ANSWER, "node 2 status");
+
+    /* No node ready: complete at once, NONE, no entries. */
+    relay_sr_begin(&sr, 3U, 5U, 0, NULL, 0U, 0U);
+    zassert_true(relay_sr_complete(&sr, 0U), "");
+    zassert_equal(relay_sr_outcome(&sr), RELAY_SR_NONE, "");
+    zassert_equal(relay_pack_start_result(&sr, out), 15U, "");
+}
+
+/* A node that answers without being in the list (it became ready during
+ * the check) is added. */
+ZTEST(start_result, test_late_node_added)
+{
+    relay_sr_t sr;
+
+    relay_sr_begin(&sr, 4U, 5U, 0, g_ids3, 1U, 0U);
+    (void)relay_sr_note(&sr, 1U, 4U, 0U);
+    (void)relay_sr_note(&sr, 7U, 4U, 0U);
+    zassert_equal(sr.n, 2U, "");
+    zassert_equal(relay_sr_outcome(&sr), RELAY_SR_ALL, "");
 }

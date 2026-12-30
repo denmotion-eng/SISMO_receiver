@@ -46,6 +46,7 @@
 #include "relay.h"
 #include "relay_core.h"
 #include "relay_usb.h"
+#include "sismo_le.h"
 #include "timesync.h"
 
 LOG_MODULE_REGISTER(relay, LOG_LEVEL_INF);
@@ -122,6 +123,14 @@ static relay_env_t      s_sc_env;
 static uint8_t          s_sc_frame[RELAY_REQ_MAX];
 static int64_t          s_sc_at;      /* its start_at_us, 0 now        */
 
+/* The answers to the last REC_START_ALL to 0xFF (R_START_RESULT, R7):
+ * under s_mtx (answers come from the Bluetooth threads too). */
+static relay_sr_t       s_sr;
+static uint8_t          s_sr_last[RELAY_START_RESULT_MAX];
+static uint16_t         s_sr_last_len;   /* 0: none since boot           */
+static uint32_t         s_sr_last_ms;
+static uint8_t          s_seq_start_result;
+
 /* ---- Helpers ----------------------------------------------------------- */
 
 static relay_node_ctr_t *prv_ctr(uint8_t node_id)
@@ -185,6 +194,11 @@ static void prv_answer(relay_out_t *out, uint8_t addr, uint8_t id,
     {
         s_stats.responses_dropped++;
     }
+    if ((id == (uint8_t)PROTO_CMD_REC_START_ALL) &&
+        (addr != RELAY_ADDR_RECEIVER) && (addr != RELAY_ADDR_ALL))
+    {
+        (void)relay_sr_note(&s_sr, addr, seq, status);
+    }
     (void)k_mutex_unlock(&s_mtx);
     if (rc != 0)
     {
@@ -247,6 +261,12 @@ static uint16_t prv_build_status(uint8_t *out, size_t cap)
             n->events_forwarded = c->forwarded;
             n->events_dropped   = c->dropped;
         }
+    }
+    if (s_sr_last_len > 0U)
+    {
+        le_put_u32(&s_status.last[0], k_uptime_get_32() - s_sr_last_ms);
+        (void)memcpy(&s_status.last[4], s_sr_last, s_sr_last_len);
+        s_status.last_len = (uint8_t)(4U + s_sr_last_len);
     }
     (void)k_mutex_unlock(&s_mtx);
     s_status.dup_count = (uint8_t)ndup;
@@ -368,7 +388,7 @@ static void prv_receiver_cmd(const relay_env_t *e, bool have_t,
         (uint8_t)APP_PATCHLEVEL, STRINGIFY(APP_EXTRAVERSION),
         STRINGIFY(APP_BUILD_VERSION)
     };
-    uint8_t  pl[160];
+    uint8_t  pl[192];
     uint16_t plen   = 0U;
     uint8_t  st     = (uint8_t)PROTO_ST_OK;
     uint32_t now    = k_uptime_get_32();
@@ -595,6 +615,48 @@ static size_t prv_sc_view(relay_sc_node_t *v, size_t cap)
     return n;
 }
 
+/* Every node answered the start-all, or 2 s passed: R_START_RESULT to the
+ * host, kept for R_GET_STATUS (section 5.1, R7). */
+static void prv_sr_poll(uint32_t now)
+{
+    uint8_t  pl[RELAY_START_RESULT_MAX];
+    uint16_t plen = 0U;
+    uint8_t  seq  = 0U;
+    uint8_t  outcome = RELAY_SR_NONE;
+    bool     done;
+
+    (void)k_mutex_lock(&s_mtx, K_FOREVER);
+    done = relay_sr_complete(&s_sr, now);
+    if (done)
+    {
+        s_sr.active = false;
+        plen    = relay_pack_start_result(&s_sr, pl);
+        outcome = relay_sr_outcome(&s_sr);
+        (void)memcpy(s_sr_last, pl, plen);
+        s_sr_last_len = plen;
+        s_sr_last_ms  = now;
+        seq = s_seq_start_result;
+        s_seq_start_result++;
+    }
+    (void)k_mutex_unlock(&s_mtx);
+    if (!done)
+    {
+        return;
+    }
+    if (outcome == RELAY_SR_ALL)
+    {
+        LOG_INF("start all: every node started (%u)",
+                (unsigned int)pl[14]);
+    }
+    else
+    {
+        LOG_WRN("start all: outcome %u (1 none, 2 split, 3 incomplete), "
+                "%u nodes", (unsigned int)outcome, (unsigned int)pl[14]);
+    }
+    prv_answer(&s_out, RELAY_ADDR_RECEIVER, RELAY_EVT_R_START_RESULT, seq,
+               (uint8_t)PROTO_ST_OK, pl, plen);
+}
+
 /* The check's result, from the relay thread's loop (RP-14). */
 static void prv_sc_poll(uint32_t now)
 {
@@ -653,19 +715,50 @@ static void prv_sc_poll(uint32_t now)
 static void prv_start_all(const relay_env_t *e)
 {
     relay_sc_node_t v[RELAY_MAX_NODES];
+    uint8_t         ids[RELAY_MAX_NODES];
     rc_info_t       ti;
     int64_t         at = 0;
     uint8_t         flags = 0U;
     size_t          n;
+    bool            busy;
+    bool            parsed;
 
-    if (!relay_start_all_parse(e->payload, e->payload_len, &flags, &at))
+    /* One start-all at a time: until every node answered (R_START_RESULT)
+     * another is answered RELAY_FULL, with no result of its own. */
+    (void)k_mutex_lock(&s_mtx, K_FOREVER);
+    busy = s_sr.active || s_sc.active;
+    (void)k_mutex_unlock(&s_mtx);
+    if (busy)
+    {
+        prv_answer(&s_out, RELAY_ADDR_ALL, e->id, e->seq, RELAY_ST_RELAY_FULL,
+                   NULL, 0U);
+        return;
+    }
+    parsed = relay_start_all_parse(e->payload, e->payload_len, &flags, &at);
+    n = central_ready_nodes(ids, ARRAY_SIZE(ids));
+    (void)k_mutex_lock(&s_mtx, K_FOREVER);
+    relay_sr_begin(&s_sr, e->seq,
+                   (e->payload_len >= 4U) ? le_get_u32(e->payload) : 0U,
+                   at, ids, n, k_uptime_get_32());
+    (void)k_mutex_unlock(&s_mtx);
+    if (!parsed)
     {
         prv_fan_out(e);   /* each node answers BAD_LENGTH */
         return;
     }
     (void)memset(&ti, 0, sizeof(ti));
     ts_get_info(&ti);
-    if ((ti.clock_state != RC_ST_NOT_SET) && relay_start_too_soon(at, ti.now_us))
+    /* Without the receiver clock no start time can be checked, and a
+     * node may still hold a lock from before (R7): refused, except a
+     * start now that the user allowed unsynced (RP-12). */
+    if ((ti.clock_state == RC_ST_NOT_SET) &&
+        ((at != 0) || ((flags & (uint8_t)PROTO_START_ALLOW_UNSYNCED) == 0U)))
+    {
+        LOG_WRN("start all refused: receiver clock not set");
+        prv_answer_each(e, RELAY_ST_NO_CLOCK);
+        return;
+    }
+    if (relay_start_too_soon(at, ti.now_us))
     {
         LOG_WRN("start all refused: start_at %lld us ahead, under %lld",
                 (long long)(at - ti.now_us), (long long)RELAY_START_MARGIN_US);
@@ -675,12 +768,6 @@ static void prv_start_all(const relay_env_t *e)
     if ((flags & (uint8_t)PROTO_START_ALLOW_UNSYNCED) != 0U)
     {
         prv_fan_out(e);   /* the user confirmed an unsynced start */
-        return;
-    }
-    if (s_sc.active)
-    {
-        prv_answer(&s_out, RELAY_ADDR_ALL, e->id, e->seq, RELAY_ST_RELAY_FULL,
-                   NULL, 0U);
         return;
     }
     n = prv_sc_view(v, ARRAY_SIZE(v));
@@ -777,11 +864,13 @@ static void prv_thread(void *p1, void *p2, void *p3)
     proto_cobs_rx_init(&s_rx, s_rx_buf, sizeof(s_rx_buf));
     for (;;)
     {
-        /* 10 ms while a REC_START_ALL check runs (RP-14). */
+        /* 10 ms while a REC_START_ALL check runs or its answers come
+         * in (RP-14, R_START_RESULT). */
         (void)k_sem_take(&s_rx_sem,
-                         K_MSEC(s_sc.active ? RELAY_SC_TICK_MS :
-                                              RELAY_TICK_MS));
+                         K_MSEC((s_sc.active || s_sr.active) ?
+                                RELAY_SC_TICK_MS : RELAY_TICK_MS));
         prv_sc_poll(k_uptime_get_32());
+        prv_sr_poll(k_uptime_get_32());
         n = relay_usb_read(chunk, sizeof(chunk));
         while (n > 0U)
         {
@@ -834,6 +923,10 @@ static void prv_node_frame(uint8_t node_id, central_ch_t ch,
     if (ch == CENTRAL_CH_RESPONSE)
     {
         (void)relay_track_take(&s_track, node_id, id, data[3]);
+        if (id == (uint8_t)PROTO_CMD_REC_START_ALL)
+        {
+            (void)relay_sr_note(&s_sr, node_id, data[3], data[4]);
+        }
         if (id == (uint8_t)PROTO_CMD_SESS_READ)
         {
             relay_dl_response(&s_dl, node_id, data[4], now);
