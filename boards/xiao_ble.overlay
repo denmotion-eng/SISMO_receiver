@@ -40,3 +40,12 @@
 	label = "SISMO log";
 	tx-fifo-size = <4096>;
 };
+
+/* Bench sync pulse (TS-6, CONFIG_SISMO_SYNC_PULSE, off by default): XIAO
+ * D0 = P0.02, wired to the DK's Arduino D3 (P1.05), plus GND. Driven by
+ * GPIOTE from an RTC1 compare (src/timesync/sync_pulse.c). */
+/ {
+	zephyr,user {
+		sync-pulse-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+	};
+};

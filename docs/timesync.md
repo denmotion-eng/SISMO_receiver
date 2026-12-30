@@ -1,7 +1,7 @@
 # Time sync — design proposal (R6, with node step 9)
 
 **Status: draft proposal for Denis (2026-12-24). Decided so far (2026-12-28): the recording
-rules of section 5, the `REC_START` flags and `boot_id` of section 6, the GPS quality gate of section 4; 2026-12-29: sync method D (TS-1), the loop rules of section 4, the beacon schedule (TS-5, built), the node clock starting values (TS-3). The rest is not decided yet.** The proposals are
+rules of section 5, the `REC_START` flags and `boot_id` of section 6, the GPS quality gate of section 4; 2026-12-29: sync method D (TS-1), the loop rules of section 4, the beacon schedule (TS-5, built), the node clock starting values (TS-3); 2026-12-30: node clock built (node 9c), wire measurement done (TS-6). The rest is not decided yet.** The proposals are
 numbered TS-1 to TS-8 (section 9). The interface and the clock rules are already decided
 (`relay_protocol.md` section 7, RP-5 and RP-9 to RP-12) and are not reopened. This document
 proposes the method: how the nodes follow the receiver clock, and how the receiver clock follows GPS.
@@ -277,6 +277,38 @@ section 5; node protocol change, to propose in SISMO_node with the beacon):
   drive or a few hours on the bench, to set the holdover limits.
 - **On a scope**, as the Nordic sample: two pins (one per board) on two channels.
 
+**TS-6 result (2026-12-30, node step 9d): 2.7 µs rms, worst 9.5 µs locked over 30 min.**
+Method as approved by Denis 2026-12-30, changed from the first bullet above: only the XIAO
+drives the pin. It cannot put an edge on a whole UTC second (its timers tick every 30.5 µs), so
+it toggles XIAO D0 (P0.02) once a second at an exact RTC1 tick (a user compare channel → PPI →
+GPIOTE, no software in the path) and logs the receiver UTC of that tick
+(`src/timesync/sync_pulse.c`). The RTC1 counter equals the kernel tick count (checked at boot),
+so the tick is on the base of `ts_local_us()`. The DK captures each edge on Arduino D3 (P1.05)
+with TIMER2 CAPTURE[3] (GPIOTE → DPPI, as INT1) and logs its own UTC of it (SISMO_node
+`src/timesync/pulse_in.c`). Error = node UTC − receiver UTC of the same edge, about 1 µs of
+measurement resolution. Bench only: both built with `pulse.conf` (`CONFIG_SISMO_SYNC_PULSE`), wires
+D0 → D3 and GND. Scripts: SISMO_node `tools/bench/bench_9d.py` and `wire_check.py`.
+
+Bench: XIAO and DK node 1 (SISMO_node 9c, `07382d5` + the pulse input), PC clock as GPS, 44 min:
+
+| Phase | Edges | Mean | rms | Worst | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Track, locked | 1,801 | +0.99 µs | 2.73 µs | 9.5 µs | 30 min, locked at every edge |
+| Downloads | 40 | +1.18 µs | 1.36 µs | 2.5 µs | 5 downloads of a 1.2 MB session, 7.8–8.6 s each (only 40 s) |
+| Acquiring | 25 | −3.5 µs | 5.9 µs | 10.5 µs | Before the lock, the clock steps onto the fit |
+| Holdover, no beacons | 301 | +8.6 µs | 29 µs | 56.5 µs | Node off the receiver's list for 5 min; "locked" cleared at 60 s |
+| Relock | 78 | +1.0 µs | 12 µs | 58.5 µs | The worst edge is the holdover error before the acquire step; locked 18 s after reconnecting |
+
+No edge lost on either side (0 late, 0 overrun). The +1 µs mean is about one TIMER2 step and the
+same on every node, so it cancels between nodes. The holdover figure is an upper bound: the
+receiver was still steered by the PC clock during it and moved up to about 145 µs from its
+starting rate over the 5 min (from its own `PULSE` lines, `rx_rate.py`), so this run mixes the
+receiver's loop with the node's own drift. To isolate the node's drift: a holdover run with the
+GPS samples stopped too (both crystals free). Against the RD-4 target (about 1 ms between
+nodes) the locked error is about 100 times smaller, and 56 µs after 5 min supports the 5 min
+`SYNC_DEGRADED` limit. Build (pulse image): flash 255,300 B, RAM 95,156 B. Not done: the
+queue-delay comparison for method B (D is built), a scope check, a multi-hour drift run.
+
 **GPS without a ZUBoard on the bench** (TS-7): the backend is not ready. To test the GPS loop on the
 bench, a test option in the PC tool could send the PC's clock as mode 1 samples, clearly named as a
 test (for example `--fake-gps`). That bends the rule "the host never sends its own clock as GPS"
@@ -292,7 +324,7 @@ host-clock mode (2) on the bench.
 | TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min. **Starting values approved by Denis 2026-12-29; tie built and measured in node step 9a (SISMO_node `5b8283f`): 0.34 µs rms 1 s ahead.** **Decided:** a session keeps its starting time base; unsynced: beacons measured only; synced past the holdover limit: `SYNC_DEGRADED` | Node |
 | TS-4 | `SYNC_BEACON` 20 bytes: `event_counter`, `epoch`, `flags`, `boot_id`; protocol version up. **Decided:** `boot_id`, a new receiver clock ignored while recording; `REC_START` / `REC_START_ALL` `start_flags` bit 0 `allow_unsynced` | Node first |
 | TS-5 | One beacon a second per node, staggered by 250 ms. **Built 2026-12-29** (below) | Here |
-| TS-6 | Measure the end result with the wire (whole-second toggles), plus the delay for B | Both |
+| TS-6 | Measure the end result with the wire. **Done 2026-12-30 (node step 9d): XIAO edge at an RTC1 tick, DK capture; locked 2.7 µs rms, worst 9.5 µs over 30 min** (section 8) | Both |
 | TS-7 | `--fake-gps` test option in the PC tool, or not | Denis |
 | TS-8 | Spike first, before building R6 | Both, see below |
 

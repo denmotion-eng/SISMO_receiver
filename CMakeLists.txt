@@ -31,6 +31,10 @@ target_sources(app PRIVATE
     src/timesync/beacon.c
 )
 
+# Bench sync pulse (TS-6), pulse.conf only.
+target_sources_ifdef(CONFIG_SISMO_SYNC_PULSE app PRIVATE
+    src/timesync/sync_pulse.c)
+
 # SISMO copy of the USB CDC ACM class (Apache-2.0, from Zephyr, through
 # SISMO_node); it uses the stack's private usbd_msg.h like the upstream
 # class does.

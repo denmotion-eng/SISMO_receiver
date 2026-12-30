@@ -20,6 +20,7 @@
 #include "central.h"
 #include "heartbeat.h"
 #include "relay.h"
+#include "sync_pulse.h"
 #include "timesync.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
@@ -99,6 +100,14 @@ int main(void)
     {
         LOG_ERR("BLE central init failed (%d)", rc);
     }
+
+#if defined(CONFIG_SISMO_SYNC_PULSE)
+    rc = sync_pulse_init();
+    if (rc != 0)
+    {
+        LOG_ERR("sync pulse init failed (%d)", rc);
+    }
+#endif
 
     for (;;)
     {

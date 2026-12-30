@@ -26,6 +26,16 @@ config SISMO_ANCHOR_SPIKE_LOG
 	  multiple of 32 (about once a second at 30 ms), to match with the
 	  node's log of the same events (R6 spike, timesync.md section 9).
 
+config SISMO_SYNC_PULSE
+	bool "Bench sync pulse for the wire measurement (TS-6)"
+	default n
+	depends on NRF_RTC_TIMER_USER_CHAN_COUNT > 0
+	help
+	  Toggle the sync-pulse-gpios pin (zephyr,user) once a second at an
+	  exact RTC1 tick, through PPI and GPIOTE, and log the tick with the
+	  receiver UTC of it. The node captures the edge with its sample timer
+	  (SISMO_node step 9d). Bench only: build with pulse.conf.
+
 # From SISMO_node Kconfig (commit 80ccfcf), receiver defaults.
 config SISMO_CDC_ACM
 	bool "SISMO copy of the USB CDC ACM class"
