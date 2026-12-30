@@ -289,7 +289,7 @@ host-clock mode (2) on the bench.
 | --- | --- | --- |
 | TS-1 | **Decided 2026-12-29:** sync method D (anchor points), B as fallback. RD-4 amendment in SISMO_node | Both |
 | TS-2 | Receiver GPS loop: model, lower envelope of 5, acquire 20 s, lock and track PI, slew 50 / 5 ppm. **Decided:** GPS quality gate in the receiver (RP-13) | Here |
-| TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min. **Decided:** a session keeps its starting time base; unsynced: beacons measured only; synced past the holdover limit: `SYNC_DEGRADED` | Node |
+| TS-3 | Node clock: pairs, LFXO–HFXO tie, acquire 3 beacons, lock fit of 16, holdover 60 s / 5 min. **Starting values approved by Denis 2026-12-29; tie built and measured in node step 9a (SISMO_node `5b8283f`): 0.34 µs rms 1 s ahead.** **Decided:** a session keeps its starting time base; unsynced: beacons measured only; synced past the holdover limit: `SYNC_DEGRADED` | Node |
 | TS-4 | `SYNC_BEACON` 20 bytes: `event_counter`, `epoch`, `flags`, `boot_id`; protocol version up. **Decided:** `boot_id`, a new receiver clock ignored while recording; `REC_START` / `REC_START_ALL` `start_flags` bit 0 `allow_unsynced` | Node first |
 | TS-5 | One beacon a second per node, staggered by 250 ms. **Built 2026-12-29** (below) | Here |
 | TS-6 | Measure the end result with the wire (whole-second toggles), plus the delay for B | Both |
