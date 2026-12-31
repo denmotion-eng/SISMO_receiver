@@ -72,6 +72,8 @@ LOG_MODULE_REGISTER(relay, LOG_LEVEL_INF);
 #define RELAY_PL_MAX            (RELAY_STATUS_MAX)
 BUILD_ASSERT(RELAY_PL_MAX >= RELAY_BONDS_PAYLOAD_MAX, "R_GET_BONDS");
 BUILD_ASSERT(RELAY_PL_MAX >= RELAY_GET_TIME_LEN, "R_GET_TIME");
+BUILD_ASSERT(RELAY_REQ_MAX <= CENTRAL_SEND_MAX, "node request limit");
+BUILD_ASSERT(RELAY_RX_BUF >= RELAY_WIRE_LEN(RELAY_ENV_IN_MAX), "input buffer");
 
 /* ---- Types ------------------------------------------------------------- */
 
@@ -626,6 +628,13 @@ static uint8_t prv_forward(uint8_t node_id, const relay_env_t *e)
     else if (rc == -ENOENT)
     {
         st = RELAY_ST_NO_NODE;
+    }
+    else if (rc == -EMSGSIZE)
+    {
+        /* Longer than this link's ATT MTU allows (a smaller MTU than 498). */
+        LOG_WRN("node %u: request of %u bytes over the link's MTU",
+                (unsigned int)node_id, (unsigned int)e->frame_len);
+        st = RELAY_ST_REFUSED;
     }
     else
     {

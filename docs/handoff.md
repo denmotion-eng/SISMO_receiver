@@ -6,8 +6,9 @@ relay, one node); R5 done on one DK (several nodes; 4 at once still to test); R6
 on one DK with node step 9 (time sync: 2.7 µs rms between receiver and node, measured
 with a wire; real GPS and 4 nodes still to test); R7 done on one DK (scheduled start
 all; 4 nodes still to test); R8 done on one DK with node step 10a (bonding; relay
-protocol 4; 4 nodes still to test).
-Next: to be set by Denis (node step 10b, MCUboot and DFU, is planned later).**
+protocol 4; 4 nodes still to test); node step 10b-3 (firmware update through the
+receiver) done on one DK, see after R8.
+Next: to be set by Denis (node step 10b-4, the network-core update, comes next on the node).**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
@@ -328,6 +329,21 @@ Steps are numbered R1… so they are not confused with the node's steps.
    **Not tested:** 4 nodes, each with its own bond; the receiver's bond table full
    (8); a node at protocol 2 (no SMP) no longer gets past the set-up (refused, backs
    off).
+
+   **With node step 10b-3 (2026-12-31, DK node 1; SISMO_node `docs/dfu.md`):** firmware
+   updates of a node through the receiver (node protocol 4, `DFU_SMP` carries MCUmgr SMP).
+   - Node requests up to 495 bytes (`RELAY_REQ_MAX`, was 64; the node's Command
+     characteristic now takes 495). `R_GET_VERSION` reports a 496-byte envelope; relay
+     protocol still 4 (the limit was already reported there). `central_send()` refuses a
+     frame over the link's ATT MTU − 3 (`RELAY_REFUSED`). `DFU_SMP` and `ENTER_DFU` to
+     every node are refused (not in the 0xFF list). The `proto_defs.h` copy is node
+     protocol 4; a node in DFU mode (`REC_STATUS` state 4) does not count as recording.
+   - **Measured** (`sismo_dl.py --receiver dfu`, 426 KB app): upload 62.1–62.3 s
+     (6.8–6.9 kB/s, one chunk per round trip at 30 ms), node back 17.8 s after the reset,
+     no link loss during the upload. Once 77.9 s: one connection attempt after the reset
+     failed to establish (0x3E) and the R8 policy backed off 60 s. On the board: 495 bytes
+     pass, 496 refused, `ENTER_DFU` to 0xFF refused. Build: flash 302,612 B (+116),
+     RAM 103,896 B (+384). Host tests 109 (more checks in two cases).
 
 ## 6. Rules for working on this repo
 

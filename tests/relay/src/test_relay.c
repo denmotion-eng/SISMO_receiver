@@ -153,8 +153,8 @@ ZTEST_SUITE(rules, NULL, NULL, NULL, NULL, NULL);
 
 static uint8_t prv_check(uint8_t addr, uint8_t id, uint16_t plen)
 {
-    static const uint8_t zeros[80] = { 0 };
-    uint8_t     env[100];
+    static const uint8_t zeros[500] = { 0 };
+    uint8_t     env[520];
     relay_env_t e;
     size_t      n = prv_env(env, sizeof(env), addr, id, 1U, zeros, plen);
 
@@ -172,10 +172,17 @@ ZTEST(rules, test_sync_beacon_refused)
 
 ZTEST(rules, test_request_size)
 {
-    /* 64-byte frame: payload 58. */
-    zassert_equal(prv_check(3U, PROTO_CMD_SET_PREVIEW, 58U), 0U, "64 B");
-    zassert_equal(prv_check(3U, PROTO_CMD_SET_PREVIEW, 59U),
-                  RELAY_ST_REFUSED, "65 B");
+    /* 495-byte frame (SISMO_node step 10b-3): payload 489. */
+    zassert_equal(prv_check(3U, PROTO_CMD_DFU_SMP, 489U), 0U, "495 B");
+    zassert_equal(prv_check(3U, PROTO_CMD_DFU_SMP, 490U),
+                  RELAY_ST_REFUSED, "496 B");
+    zassert_equal(prv_check(3U, PROTO_CMD_SET_PREVIEW, 59U), 0U,
+                  "65 B, refused before 10b-3");
+    /* An update goes to one node at a time. */
+    zassert_equal(prv_check(RELAY_ADDR_ALL, PROTO_CMD_DFU_SMP, 100U),
+                  RELAY_ST_REFUSED, "DFU_SMP to every node");
+    zassert_equal(prv_check(RELAY_ADDR_ALL, PROTO_CMD_ENTER_DFU, 0U),
+                  RELAY_ST_REFUSED, "ENTER_DFU to every node");
 }
 
 ZTEST(rules, test_one_node_anything)
@@ -370,8 +377,7 @@ ZTEST(payloads, test_version)
     zassert_equal(out[3], RELAY_PROTOCOL_VERSION, "relay protocol");
     zassert_mem_equal(&out[4], "dev\0\0\0\0\0", 8U, "extra");
     zassert_mem_equal(&out[12], "01234567", 8U, "git hash cut to 8");
-    zassert_equal(out[20], 65U, "max envelope lo");
-    zassert_equal(out[21], 0U, "max envelope hi");
+    zassert_equal(out[20] | (out[21] << 8), 496, "max envelope (10b-3)");
     zassert_equal(out[22], 4U, "max nodes");
 }
 

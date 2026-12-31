@@ -135,13 +135,18 @@ typedef struct
  */
 int32_t central_init(const central_cb_t *cb);
 
+/** Largest request frame central_send() takes: the node's Command
+ *  characteristic, ATT MTU 498 - 3 (SISMO_node step 10b-3; 64 before). */
+#define CENTRAL_SEND_MAX        (495U)
+
 /**
  * @brief  Write a request frame to a ready node's Command characteristic
  *         (write without response).
  *
  * @return 0; -ENOENT if no ready node has this ID; -EBUSY if (id, seq)
- *         matches a request of the receiver's own in flight; -EINVAL for
- *         a bad length; another negative code if the write failed.
+ *         matches a request of the receiver's own in flight; -EMSGSIZE if
+ *         the frame does not fit this link's ATT MTU; -EINVAL for a bad
+ *         length; another negative code if the write failed.
  */
 int32_t central_send(uint8_t node_id, const uint8_t *frame, uint16_t len);
 

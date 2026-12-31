@@ -66,8 +66,9 @@ extern "C" {
 
 /* ---- Sizes (section 2.2) ----------------------------------------------- */
 
-/** Largest request frame to a node (its Command characteristic). */
-#define RELAY_REQ_MAX           (64U)
+/** Largest request frame to a node: its Command characteristic, ATT MTU
+ *  498 - 3 (SISMO_node step 10b-3, for DFU_SMP; 64 before). */
+#define RELAY_REQ_MAX           (495U)
 /** Largest host -> receiver envelope. */
 #define RELAY_ENV_IN_MAX        (RELAY_REQ_MAX + 1U)
 /** Receiver input buffer: a longer envelope is dropped. */

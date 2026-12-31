@@ -112,7 +112,7 @@ LOG_MODULE_REGISTER(central, LOG_LEVEL_INF);
 /* Smallest ATT MTU of a live link (BLE default); 0 when the link is gone. */
 #define CENTRAL_ATT_MIN_MTU     (23U)
 
-/* Largest request frame the node takes on Command. */
+/* Largest request frame of the receiver's own (beacons, polls, queries). */
 #define CENTRAL_REQ_MAX         (64U)
 
 /* Smallest node -> host frame: len, id, seq, status, crc. */
@@ -2087,7 +2087,7 @@ int32_t central_send(uint8_t node_id, const uint8_t *frame, uint16_t len)
     int              rc;
 
     if ((frame == NULL) || (len < PROTO_REQ_OVERHEAD) ||
-        (len > CENTRAL_REQ_MAX))
+        (len > CENTRAL_SEND_MAX))
     {
         return -EINVAL;
     }
@@ -2095,6 +2095,13 @@ int32_t central_send(uint8_t node_id, const uint8_t *frame, uint16_t len)
     if (l == NULL)
     {
         return -ENOENT;
+    }
+    /* One ATT write: a link whose MTU exchange gave less than 498 takes
+     * less (step 10b-3: DFU_SMP up to 495). */
+    if ((uint32_t)len + 3U > (uint32_t)bt_gatt_get_mtu(conn))
+    {
+        bt_conn_unref(conn);
+        return -EMSGSIZE;
     }
     key   = k_spin_lock(&s_lock);
     clash = l->own_pending && (l->own_step < CENTRAL_OWN_COUNT) &&

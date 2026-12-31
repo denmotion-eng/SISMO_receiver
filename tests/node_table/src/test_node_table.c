@@ -272,6 +272,13 @@ ZTEST(recording, test_from_response)
     zassert_true(nt_rec_from_response(PROTO_CMD_REC_STATUS, PROTO_ST_OK,
                                       st_dl, 1U, &rec) && !rec,
                  "3 downloading is not recording");
+    {
+        static const uint8_t st_dfu[1] = { 4U };   /* node protocol 4 */
+
+        zassert_true(nt_rec_from_response(PROTO_CMD_REC_STATUS, PROTO_ST_OK,
+                                          st_dfu, 1U, &rec) && !rec,
+                     "4 DFU mode is not recording");
+    }
     zassert_false(nt_rec_from_response(PROTO_CMD_REC_STATUS, PROTO_ST_OK,
                                        st_rec, 0U, &rec), "no payload");
     zassert_false(nt_rec_from_response(PROTO_CMD_REC_STATUS,

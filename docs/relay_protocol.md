@@ -71,11 +71,16 @@ Nodes are addressed by `node_id`, not by connection slot (**RP-1**):
 
 | Direction | Largest frame | Largest envelope | Why |
 | --- | --- | --- | --- |
-| Host to the receiver (any `addr`) | 64 | 65 | The node's Command characteristic takes requests up to 64 bytes; receiver requests are shorter |
+| Host to the receiver (any `addr`) | 495 | 496 | The node's Command characteristic takes requests up to 495 bytes (SISMO_node step 10b-3, for `DFU_SMP`; 64 before, and 64 and 65 here before then); receiver requests are shorter |
 | Node to host | 495 | 496 | ATT MTU 498 − 3 (the node sizes its events to the MTU) |
 | Receiver to host | 512 | 513 | Receiver responses and events (section 5) |
 
-- A node request longer than 64 bytes is answered `RELAY_REFUSED` (section 3).
+- A node request longer than 495 bytes is answered `RELAY_REFUSED` (section 3), and so is one
+  longer than that node's link takes (ATT MTU − 3, if the MTU exchange gave less than 498).
+- The host reads the limit from `R_GET_VERSION` (`max_envelope_len`): a receiver before this
+  change says 65. The relay protocol version is unchanged (4): the limit was already reported.
+- A node before step 10b-3 still takes 64 bytes: a longer request reaches it but is refused by its
+  GATT server, and no response comes (write without response). The PC tool says so.
 - The receiver's input buffer holds 520 bytes; a longer envelope cannot be read whole and is
   dropped without a reply.
 - COBS adds at most 1 byte per 254, plus the two 0x00.
@@ -92,7 +97,7 @@ higher, so the host can always tell who answered.
 | 0x20 | `NO_NODE` | A node address | No connected node has this `node_id` |
 | 0x21 | `NODE_LOST` | A node address | The link dropped after the request was sent and before the response came |
 | 0x22 | `RELAY_FULL` | A node address | No room to queue the request for that node; retry later |
-| 0x23 | `RELAY_REFUSED` | A node address | The host may not send this through the receiver: `SYNC_BEACON` (the receiver is the only beacon source, section 7), a request over 64 bytes, or a command not allowed to every node at once (section 4.3) |
+| 0x23 | `RELAY_REFUSED` | A node address | The host may not send this through the receiver: `SYNC_BEACON` (the receiver is the only beacon source, section 7), a request over 495 bytes or over the node link's MTU, or a command not allowed to every node at once (section 4.3) |
 | 0x24 | `DOWNLOAD_ACTIVE` | A node address | `SESS_READ` while another node is downloading through the receiver (section 4.4) |
 | 0x25 | `GPS_NOT_READY` | `R_SET_TIME` mode 0 | The GPS quality check has not passed long enough for a first step (section 7, GPS quality) |
 | 0x26 | `NOT_ALL_SYNCED` | `REC_START_ALL` to 0xFF | Not every ready node is locked to the receiver clock: nothing was sent to any node (section 4.3, RP-14) |
