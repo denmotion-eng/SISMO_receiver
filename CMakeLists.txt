@@ -20,6 +20,7 @@ target_sources(app PRIVATE
     src/protocol/node_version.c
     src/central/node_name.c
     src/central/node_table.c
+    src/central/pair_policy.c
     src/central/anchor.c
     src/central/central.c
     src/relay/relay_core.c

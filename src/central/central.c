@@ -6,7 +6,14 @@
  *
  * Flow per link (one slot of NT_SLOTS):
  *   scan (passive) -> a "SISMO-<id>" advertiser the node list allows, id
- *   1-254, not already linked -> connect
+ *   1-254, not already linked, not in its back-off -> connect
+ *   -> security level 2 first (step R8, SISMO_node docs/security.md 5): a
+ *      bonded node encrypts with the stored key, a new one pairs (LE Secure
+ *      Connections, Just Works). Refused (pairing not allowed, or the link
+ *      never established: the node's accept list filters the receiver
+ *      out): no retry for 60 s. Key missing (the node dropped its bond):
+ *      the receiver deletes its own bond and pairs again at the next
+ *      connection.
  *   -> ATT MTU exchange and data length 251 requested (2M PHY: the node
  *      asks for it; the receiver asks only if the ready link is not on it)
  *   -> discover the SISMO service (NCS GATT discovery manager)
@@ -73,6 +80,7 @@
 #include "node_name.h"
 #include "node_table.h"
 #include "node_version.h"
+#include "pair_policy.h"
 #include "proto_defs.h"
 #include "proto_frame.h"
 #include "relay_core.h"
@@ -101,6 +109,9 @@ LOG_MODULE_REGISTER(central, LOG_LEVEL_INF);
 #define CENTRAL_POLL_MS         (1000)
 #define CENTRAL_POLL_STAGGER_MS (250)
 
+/* Smallest ATT MTU of a live link (BLE default); 0 when the link is gone. */
+#define CENTRAL_ATT_MIN_MTU     (23U)
+
 /* Largest request frame the node takes on Command. */
 #define CENTRAL_REQ_MAX         (64U)
 
@@ -120,9 +131,17 @@ LOG_MODULE_REGISTER(central, LOG_LEVEL_INF);
 /* central_stop(): longest wait for the links to close (ms). */
 #define CENTRAL_STOP_WAIT_MS    (500U)
 
-/* Settings key of the node list. */
+/* Settings keys: the node list, and the node_id last seen at each bonded
+ * address (step R8). */
 #define CENTRAL_SETTINGS_ROOT   "sismo"
 #define CENTRAL_SETTINGS_NODES  "sismo/nodes"
+#define CENTRAL_SETTINGS_BONDS  "sismo/bondids"
+
+/* pair_policy.h names Zephyr's error, without including Zephyr. */
+BUILD_ASSERT(PP_ERR_KEY_MISSING ==
+             (uint8_t)BT_SECURITY_ERR_PIN_OR_KEY_MISSING, "key missing");
+BUILD_ASSERT(PP_HCI_CONN_FAIL == BT_HCI_ERR_CONN_FAIL_TO_ESTAB, "0x3E");
+BUILD_ASSERT(PP_SEEN_MAX >= CONFIG_BT_MAX_PAIRED, "a node_id per bond");
 
 /* ---- Types ------------------------------------------------------------- */
 
@@ -161,6 +180,10 @@ typedef struct
     uint32_t                        time_answers; /* GET_TIME answers read  */
     bool                            time_asap;   /* refresh: GET_TIME next */
     uint8_t                         proto_ver;   /* GET_VERSION, 0 unknown  */
+    /* Security (step R8): encrypted once on this link; the error seen. */
+    bool                            secured;
+    uint8_t                         security;    /* CENTRAL_SEC_*           */
+    uint8_t                         sec_err;     /* bt_security_err, 0 none */
     struct k_work_delayable         own_work;
     /* SYNC_BEACON (R6, method D): one a second, slot x 250 ms past the
      * second. */
@@ -234,6 +257,15 @@ static nt_dups_t               s_dups;        /* under s_lock */
 static nt_rec_t                s_rec;         /* under s_lock */
 static uint32_t                s_connects;    /* under s_lock */
 static uint32_t                s_boot_id;     /* SYNC_BEACON boot_id */
+static pp_backoff_t            s_backoff;     /* under s_lock (R8) */
+static pp_seen_t               s_seen;        /* under s_lock (R8) */
+
+/* Bonds (step R8), system workqueue: a key-missing node's bond deleted,
+ * and the node_id table saved (settings writes, not from the BT threads). */
+static struct k_work           s_unpair_work;
+static bt_addr_le_t            s_unpair_addr;  /* under s_lock */
+static bool                    s_unpair_due;   /* under s_lock */
+static struct k_work           s_seen_work;
 
 /* Scan control: system workqueue, and device_found (BT RX thread). */
 static struct k_work_delayable s_scan_work;
@@ -424,11 +456,31 @@ static int prv_settings_set(const char *name, size_t len,
                             settings_read_cb read_cb, void *cb_arg)
 {
     uint8_t          buf[1U + NT_LIST_MAX];
+    uint8_t          sbuf[PP_SEEN_STORE_MAX];
     nt_list_t        l;
+    pp_seen_t        seen;
     const char      *next = NULL;
     k_spinlock_key_t key;
     ssize_t          rd;
 
+    if (settings_name_steq(name, "bondids", &next) && (next == NULL))
+    {
+        /* The node_id last seen at each bonded address (step R8). */
+        if (len > sizeof(sbuf))
+        {
+            return -EINVAL;
+        }
+        rd = read_cb(cb_arg, sbuf, len);
+        if ((rd < 0) || (pp_seen_load(&seen, sbuf, (size_t)rd) != 0))
+        {
+            LOG_WRN("stored bond node IDs unreadable: unknown until seen");
+            return 0;
+        }
+        key    = k_spin_lock(&s_lock);
+        s_seen = seen;
+        k_spin_unlock(&s_lock, key);
+        return 0;
+    }
     if (!settings_name_steq(name, "nodes", &next) || (next != NULL))
     {
         return -ENOENT;
@@ -605,6 +657,9 @@ static void prv_connect(central_link_t *l, const bt_addr_le_t *addr,
     l->rssi    = rssi;
     l->beacon_seq = 0U;
     l->beacon_on  = false;
+    l->secured    = false;
+    l->security   = CENTRAL_SEC_NONE;
+    l->sec_err    = 0U;
     bt_addr_le_copy(&l->addr, addr);
     (void)memset(&l->stats, 0, sizeof(l->stats));
     l->stats.node_id = ad->node_id;
@@ -678,8 +733,10 @@ static void prv_device_found(const bt_addr_le_t *addr, int8_t rssi,
                         k_uptime_get_32());
         }
     }
+    /* A node refused in the last 60 s is not tried again yet (R8). */
     if ((linked == NULL) && allowed && (s_dl_node == 0U) &&
-        !prv_setup_busy_locked())
+        !prv_setup_busy_locked() &&
+        !pp_blocked(&s_backoff, addr->a.val, atype, k_uptime_get_32()))
     {
         slot = prv_free_slot_locked();
     }
@@ -830,7 +887,8 @@ static void prv_announce(central_link_t *l)
     prv_check_wheel(l);
     if ((s_cb != NULL) && (s_cb->link != NULL))
     {
-        s_cb->link(l->node_id, l->slot, true, 0U, l->wheel, l->sync_state);
+        s_cb->link(l->node_id, l->slot, true, 0U, l->wheel, l->sync_state,
+                   l->security, PP_ERR_NONE);
     }
 }
 
@@ -1129,7 +1187,8 @@ static void prv_own_time(central_link_t *l, const proto_frame_t *f)
                 (unsigned int)was, (unsigned int)ss);
         if ((s_cb != NULL) && (s_cb->link != NULL))
         {
-            s_cb->link(l->node_id, l->slot, true, 0U, l->wheel, ss);
+            s_cb->link(l->node_id, l->slot, true, 0U, l->wheel, ss,
+                       l->security, PP_ERR_NONE);
         }
     }
 }
@@ -1404,6 +1463,11 @@ static int prv_subscribe(central_link_t *l, struct bt_conn *conn,
     p->value_handle = value_handle;
     p->ccc_handle   = ccc_handle;
     p->value        = BT_GATT_CCC_NOTIFY;
+    /* Step R8: with a bond, Zephyr would keep the subscription after the
+     * link ends and write the CCC again on its own at the next connection.
+     * Volatile: it ends with the link, and each set-up subscribes, as
+     * before bonding. */
+    atomic_set_bit(p->flags, BT_GATT_SUBSCRIBE_FLAG_VOLATILE);
     return bt_gatt_subscribe(conn, p);
 }
 
@@ -1505,25 +1569,40 @@ static const struct bt_gatt_dm_cb s_dm_cb = {
     .error_found       = prv_dm_error,
 };
 
-static void prv_mtu_done(struct bt_conn *conn, uint8_t err,
-                         struct bt_gatt_exchange_params *params)
+static void prv_discover(central_link_t *l, struct bt_conn *conn)
 {
-    central_link_t *l = CONTAINER_OF(params, central_link_t, mtu_params);
-    int             rc;
+    int rc = bt_gatt_dm_start(conn, &s_uuid_svc.uuid, &s_dm_cb, l);
 
-    if (err != 0U)
-    {
-        LOG_WRN("ATT MTU exchange failed (0x%02x)", (unsigned int)err);
-    }
-    LOG_INF("node %u: ATT MTU %u (max frame %u)", (unsigned int)l->node_id,
-            (unsigned int)bt_gatt_get_mtu(conn),
-            (unsigned int)(bt_gatt_get_mtu(conn) - 3U));
-    rc = bt_gatt_dm_start(conn, &s_uuid_svc.uuid, &s_dm_cb, l);
     if (rc != 0)
     {
         LOG_ERR("discovery start failed (%d)", rc);
         prv_disconnect(l, conn, "discovery start failed");
     }
+}
+
+static void prv_mtu_done(struct bt_conn *conn, uint8_t err,
+                         struct bt_gatt_exchange_params *params)
+{
+    central_link_t *l   = CONTAINER_OF(params, central_link_t, mtu_params);
+    uint16_t        mtu = bt_gatt_get_mtu(conn);
+
+    if (err != 0U)
+    {
+        /* Most often the link is gone (MTU 0): its end tells why. */
+        LOG_WRN("node %u: ATT MTU exchange failed (0x%02x), MTU %u",
+                (unsigned int)l->node_id, (unsigned int)err,
+                (unsigned int)mtu);
+        if (mtu < CENTRAL_ATT_MIN_MTU)
+        {
+            return;
+        }
+    }
+    else
+    {
+        LOG_INF("node %u: ATT MTU %u (max frame %u)", (unsigned int)l->node_id,
+                (unsigned int)mtu, (unsigned int)(mtu - 3U));
+    }
+    prv_discover(l, conn);
 }
 
 /* ---- Connection callbacks ---------------------------------------------- */
@@ -1545,6 +1624,13 @@ static void prv_connected(struct bt_conn *conn, uint8_t err)
         key = k_spin_lock(&s_lock);
         l->conn  = NULL;
         l->state = LINK_IDLE;
+        /* 0x3E here too: the node never answered (R8 back-off). */
+        if (pp_on_link_end(false, 0U, err, NULL) == PP_ACT_BACKOFF)
+        {
+            pp_refuse(&s_backoff, l->node_id, l->addr.a.val,
+                      (l->addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U,
+                      PP_ERR_NO_CONN, k_uptime_get_32());
+        }
         k_spin_unlock(&s_lock, key);
         bt_conn_unref(conn);   /* scanning resumes when it is recycled */
         return;
@@ -1555,8 +1641,23 @@ static void prv_connected(struct bt_conn *conn, uint8_t err)
     s_connects++;
     k_spin_unlock(&s_lock, key);
     (void)memset(l->ev_seq_valid, 0, sizeof(l->ev_seq_valid));
-    LOG_INF("connected to node %u (slot %u)", (unsigned int)l->node_id,
-            (unsigned int)l->slot);
+    LOG_INF("connected to node %u (slot %u)%s", (unsigned int)l->node_id,
+            (unsigned int)l->slot,
+            bt_le_bond_exists(BT_ID_DEFAULT, &l->addr) ? ", bonded" : "");
+
+    /* Step R8: security first; the set-up goes on in prv_security(). */
+    rc = bt_conn_set_security(conn, BT_SECURITY_L2);
+    if (rc != 0)
+    {
+        LOG_ERR("security request failed (%d)", rc);
+        prv_disconnect(l, conn, "security request failed");
+    }
+}
+
+/* Encrypted: the rest of the set-up, as before bonding. */
+static void prv_setup_link(central_link_t *l, struct bt_conn *conn)
+{
+    int rc;
 
     /* No PHY request here: the node asks for 2M on connection, and two
      * requests at once collide (HCI 0x3A, controller busy, seen in R3).
@@ -1568,17 +1669,114 @@ static void prv_connected(struct bt_conn *conn, uint8_t err)
     }
     l->mtu_params.func = prv_mtu_done;
     rc = bt_gatt_exchange_mtu(conn, &l->mtu_params);
-    if (rc != 0)
+    if (rc == -EALREADY)
+    {
+        /* Step R8: while security ran, the node's own MTU exchange (it
+         * asks on connection) finished: the MTU is set already. */
+        LOG_INF("node %u: ATT MTU %u (exchanged by the node)",
+                (unsigned int)l->node_id, (unsigned int)bt_gatt_get_mtu(conn));
+        prv_discover(l, conn);
+    }
+    else if (rc != 0)
     {
         LOG_ERR("ATT MTU exchange start failed (%d)", rc);
         prv_disconnect(l, conn, "MTU exchange failed");
     }
 }
 
+static void prv_count_bond(const struct bt_bond_info *info, void *user_data)
+{
+    (void)info;
+    (*(uint32_t *)user_data)++;
+}
+
+static uint32_t prv_bond_count(void)
+{
+    uint32_t n = 0U;
+
+    bt_foreach_bond(BT_ID_DEFAULT, prv_count_bond, &n);
+    return n;
+}
+
+static void prv_security(struct bt_conn *conn, bt_security_t level,
+                         enum bt_security_err err)
+{
+    central_link_t  *l = prv_link_by_conn(conn);
+    k_spinlock_key_t key;
+    uint8_t          atype;
+    bool             first;
+    bool             bonded;
+    bool             save;
+
+    if (l == NULL)
+    {
+        return;
+    }
+    if (err != BT_SECURITY_ERR_SUCCESS)
+    {
+        key = k_spin_lock(&s_lock);
+        if (!l->secured)
+        {
+            l->sec_err = (uint8_t)err;
+        }
+        k_spin_unlock(&s_lock, key);
+        LOG_WRN("node %u: security failed (%d, level %d)",
+                (unsigned int)l->node_id, (int)err, (int)level);
+        if (err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING)
+        {
+            /* The node dropped its bond with the receiver: drop ours too
+             * (system workqueue, before the node is found again), then
+             * pair at the next connection, if the node's window is open. */
+            key = k_spin_lock(&s_lock);
+            bt_addr_le_copy(&s_unpair_addr, &l->addr);
+            s_unpair_due = true;
+            k_spin_unlock(&s_lock, key);
+            (void)k_work_submit(&s_unpair_work);
+            prv_disconnect(l, conn, "key missing");
+            return;
+        }
+        if (prv_bond_count() >= (uint32_t)CONFIG_BT_MAX_PAIRED)
+        {
+            LOG_WRN("receiver bond table full (%u): R_UNPAIR one",
+                    (unsigned int)CONFIG_BT_MAX_PAIRED);
+        }
+        prv_disconnect(l, conn, "security refused");
+        return;
+    }
+    if (level < BT_SECURITY_L2)
+    {
+        return;   /* not encrypted yet */
+    }
+    bonded = bt_le_bond_exists(BT_ID_DEFAULT, &l->addr);
+    atype  = (l->addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U;
+    key    = k_spin_lock(&s_lock);
+    first        = !l->secured;
+    l->secured   = true;
+    l->sec_err   = 0U;
+    l->security  = bonded ? CENTRAL_SEC_BONDED : CENTRAL_SEC_ENCRYPTED;
+    pp_clear(&s_backoff, l->addr.a.val, atype);
+    save = bonded && pp_seen_note(&s_seen, l->addr.a.val, atype, l->node_id);
+    k_spin_unlock(&s_lock, key);
+    if (save)
+    {
+        (void)k_work_submit(&s_seen_work);
+    }
+    if (!first)
+    {
+        return;   /* encrypted again on a link set up already */
+    }
+    LOG_INF("node %u: encrypted (level %d)%s", (unsigned int)l->node_id,
+            (int)level, bonded ? ", bonded" : ", not bonded");
+    prv_setup_link(l, conn);
+}
+
 static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
 {
     central_link_t  *l = prv_link_by_conn(conn);
     k_spinlock_key_t key;
+    pp_action_t      act;
+    uint8_t          pair_error = PP_ERR_NONE;
+    uint8_t          security;
     bool             was_ready;
 
     if (l == NULL)
@@ -1592,6 +1790,18 @@ static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
     (void)k_work_cancel_delayable(&l->beacon_work);
     anchor_forget(bt_conn_index(conn));
     key = k_spin_lock(&s_lock);
+    /* Step R8: a refusal in the set-up backs the node off for 60 s. */
+    act = pp_on_link_end(l->secured, l->sec_err, reason, &pair_error);
+    if (act == PP_ACT_BACKOFF)
+    {
+        pp_refuse(&s_backoff, l->node_id, l->addr.a.val,
+                  (l->addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U, pair_error,
+                  k_uptime_get_32());
+    }
+    security       = l->security;
+    l->secured     = false;
+    l->security    = CENTRAL_SEC_NONE;
+    l->sec_err     = 0U;
     was_ready      = (l->state == LINK_READY);
     l->conn        = NULL;
     l->state       = LINK_IDLE;
@@ -1603,10 +1813,28 @@ static void prv_disconnected(struct bt_conn *conn, uint8_t reason)
     l->stats.ready = false;
     l->subscribed  = 0U;
     k_spin_unlock(&s_lock, key);
-    if (was_ready && (s_cb != NULL) && (s_cb->link != NULL))
+    if (act == PP_ACT_BACKOFF)
+    {
+        LOG_WRN("node %u refused (pair_error 0x%02x): not tried again for "
+                "%u s", (unsigned int)l->node_id, (unsigned int)pair_error,
+                (unsigned int)(PP_BACKOFF_MS / 1000U));
+    }
+    else if (act == PP_ACT_REPAIR)
+    {
+        LOG_WRN("node %u lost its bond with the receiver: pairing again",
+                (unsigned int)l->node_id);
+    }
+    else
+    {
+        /* an ordinary link end */
+    }
+    /* Down after ready, or a pairing error in the set-up (R8): told to the
+     * host. */
+    if ((was_ready || (pair_error != PP_ERR_NONE)) && (s_cb != NULL) &&
+        (s_cb->link != NULL))
     {
         s_cb->link(l->node_id, l->slot, false, reason, l->wheel,
-                   NT_SYNC_UNKNOWN);
+                   NT_SYNC_UNKNOWN, security, pair_error);
     }
     bt_conn_unref(conn);   /* scanning resumes when it is recycled */
 }
@@ -1663,10 +1891,118 @@ static void prv_data_len_updated(struct bt_conn *conn,
             (unsigned int)info->rx_max_len, (unsigned int)info->rx_max_time);
 }
 
+/* Pairing done (step R8): the bond is stored now, so the link counts as
+ * bonded, and the node_id seen at the address is kept. */
+static void prv_pairing_complete(struct bt_conn *conn, bool bonded)
+{
+    central_link_t  *l = prv_link_by_conn(conn);
+    k_spinlock_key_t key;
+    bool             save = false;
+
+    if (l == NULL)
+    {
+        return;
+    }
+    LOG_INF("node %u: paired%s", (unsigned int)l->node_id,
+            bonded ? ", bond stored" : ", not bonded");
+    if (bonded)
+    {
+        key = k_spin_lock(&s_lock);
+        l->security = CENTRAL_SEC_BONDED;
+        save = pp_seen_note(&s_seen, l->addr.a.val,
+                            (l->addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U,
+                            l->node_id);
+        k_spin_unlock(&s_lock, key);
+    }
+    if (save)
+    {
+        (void)k_work_submit(&s_seen_work);
+    }
+}
+
+static void prv_pairing_failed(struct bt_conn *conn,
+                               enum bt_security_err reason)
+{
+    central_link_t *l = prv_link_by_conn(conn);
+
+    LOG_WRN("node %u: pairing failed (%d)",
+            (unsigned int)((l != NULL) ? l->node_id : 0U), (int)reason);
+}
+
+static void prv_bond_deleted(uint8_t id, const bt_addr_le_t *peer)
+{
+    char addr[BT_ADDR_LE_STR_LEN];
+
+    (void)id;
+    bt_addr_le_to_str(peer, addr, sizeof(addr));
+    LOG_INF("bond with %s deleted", addr);
+}
+
+static struct bt_conn_auth_info_cb s_auth_info_cb = {
+    .pairing_complete = prv_pairing_complete,
+    .pairing_failed   = prv_pairing_failed,
+    .bond_deleted     = prv_bond_deleted,
+};
+
+/* Save the node_id table (system workqueue). */
+static void prv_seen_work(struct k_work *work)
+{
+    uint8_t          buf[PP_SEEN_STORE_MAX];
+    size_t           n;
+    k_spinlock_key_t key;
+    int              rc;
+
+    (void)work;
+    key = k_spin_lock(&s_lock);
+    n   = pp_seen_store(&s_seen, buf, sizeof(buf));
+    k_spin_unlock(&s_lock, key);
+    rc = settings_save_one(CENTRAL_SETTINGS_BONDS, buf, n);
+    if (rc != 0)
+    {
+        LOG_WRN("bond node IDs not saved (%d)", rc);
+    }
+}
+
+/* Key missing (system workqueue): delete the receiver's bond; bt_unpair
+ * closes the link if it is still up. */
+static void prv_unpair_work(struct k_work *work)
+{
+    bt_addr_le_t     addr;
+    char             str[BT_ADDR_LE_STR_LEN];
+    k_spinlock_key_t key;
+    bool             due;
+    bool             save;
+    int              rc;
+
+    (void)work;
+    key  = k_spin_lock(&s_lock);
+    due  = s_unpair_due;
+    bt_addr_le_copy(&addr, &s_unpair_addr);
+    s_unpair_due = false;
+    save = due && pp_seen_forget(&s_seen, addr.a.val,
+                                 (addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U);
+    k_spin_unlock(&s_lock, key);
+    if (!due)
+    {
+        return;
+    }
+    bt_addr_le_to_str(&addr, str, sizeof(str));
+    rc = bt_unpair(BT_ID_DEFAULT, &addr);
+    if (rc != 0)
+    {
+        LOG_ERR("bond with %s not deleted (%d)", str, rc);
+    }
+    if (save)
+    {
+        prv_seen_work(&s_seen_work);
+    }
+}
+
 BT_CONN_CB_DEFINE(s_conn_cb) = {
     .connected           = prv_connected,
     .disconnected        = prv_disconnected,
     .recycled            = prv_recycled,
+    .security_changed    = prv_security,
     .le_param_req        = prv_param_req,
     .le_param_updated    = prv_param_updated,
     .le_phy_updated      = prv_phy_updated,
@@ -1692,8 +2028,12 @@ int32_t central_init(const central_cb_t *cb)
     nt_rec_init(&s_rec);
     nt_seen_reset(&s_rscan_seen);
     nt_seen_reset(&s_warned);
+    pp_backoff_init(&s_backoff);
+    pp_seen_init(&s_seen);
     k_work_init_delayable(&s_scan_work, prv_scan_work);
     k_work_init(&s_dl_work, prv_dl_work);
+    k_work_init(&s_unpair_work, prv_unpair_work);
+    k_work_init(&s_seen_work, prv_seen_work);
 
     rc = settings_subsys_init();
     if (rc == 0)
@@ -1706,12 +2046,25 @@ int32_t central_init(const central_cb_t *cb)
     }
     prv_log_list("node list");
 
+    rc = bt_conn_auth_info_cb_register(&s_auth_info_cb);
+    if (rc != 0)
+    {
+        LOG_ERR("pairing callbacks not registered (%d)", rc);
+    }
     rc = bt_enable(NULL);
     if (rc != 0)
     {
         LOG_ERR("Bluetooth enable failed (%d)", rc);
         return (int32_t)rc;
     }
+    /* The bonds and the identity (step R8, CONFIG_BT_SETTINGS): loaded
+     * after bt_enable(), before scanning. */
+    rc = settings_load_subtree("bt");
+    if (rc != 0)
+    {
+        LOG_ERR("Bluetooth settings load failed (%d): no bonds", rc);
+    }
+    LOG_INF("%u bond(s)", (unsigned int)prv_bond_count());
     /* Sync method D (R6): the links' anchor points. Without them the
      * links still work; only the beacons would miss their reference. */
     (void)anchor_init();
@@ -1869,6 +2222,7 @@ size_t central_links(central_link_info_t *out, size_t cap)
         o->node_id      = l->node_id;
         o->wheel        = l->wheel;
         o->sync_state   = l->sync_state;
+        o->security     = l->security;
         o->rssi_dbm     = l->rssi;
         (void)memcpy(o->bt_addr, l->addr.a.val, sizeof(o->bt_addr));
         o->bt_addr_type = (l->addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U;
@@ -2023,6 +2377,100 @@ size_t central_dups(nt_dup_t *out, size_t cap)
     n = nt_dup_list(&s_dups, out, cap);
     k_spin_unlock(&s_lock, key);
     return n;
+}
+
+size_t central_refused(pp_refused_t *out, size_t cap)
+{
+    k_spinlock_key_t key = k_spin_lock(&s_lock);
+    size_t           n   = pp_refused_list(&s_backoff, k_uptime_get_32(),
+                                           out, cap);
+
+    k_spin_unlock(&s_lock, key);
+    return n;
+}
+
+typedef struct
+{
+    central_bond_t *out;
+    size_t          cap;
+    size_t          n;
+} central_bond_ctx_t;
+
+static void prv_bond_entry(const struct bt_bond_info *info, void *user_data)
+{
+    central_bond_ctx_t *c = (central_bond_ctx_t *)user_data;
+    central_bond_t     *b;
+
+    if (c->n >= c->cap)
+    {
+        return;
+    }
+    b = &c->out[c->n];
+    (void)memcpy(b->bt_addr, info->addr.a.val, sizeof(b->bt_addr));
+    b->bt_addr_type = (info->addr.type == BT_ADDR_LE_PUBLIC) ? 0U : 1U;
+    b->node_id      = 0U;
+    c->n++;
+}
+
+size_t central_bonds(central_bond_t *out, size_t cap)
+{
+    central_bond_ctx_t c = { out, cap, 0U };
+    k_spinlock_key_t   key;
+    size_t             i;
+
+    if (out == NULL)
+    {
+        return 0U;
+    }
+    bt_foreach_bond(BT_ID_DEFAULT, prv_bond_entry, &c);
+    key = k_spin_lock(&s_lock);
+    for (i = 0U; i < c.n; i++)
+    {
+        out[i].node_id = pp_seen_id(&s_seen, out[i].bt_addr,
+                                    out[i].bt_addr_type);
+    }
+    k_spin_unlock(&s_lock, key);
+    return c.n;
+}
+
+int32_t central_unpair(const uint8_t *addr, uint8_t type, uint8_t *left)
+{
+    bt_addr_le_t     a;
+    k_spinlock_key_t key;
+    bool             all = (type == PP_UNPAIR_ALL);
+    bool             save;
+    int              rc;
+
+    if ((left == NULL) || (!all && ((addr == NULL) || (type > 1U))))
+    {
+        return -EINVAL;
+    }
+    if (!all)
+    {
+        a.type = (type == 0U) ? BT_ADDR_LE_PUBLIC : BT_ADDR_LE_RANDOM;
+        (void)memcpy(a.a.val, addr, sizeof(a.a.val));
+        if (!bt_le_bond_exists(BT_ID_DEFAULT, &a))
+        {
+            *left = (uint8_t)prv_bond_count();
+            return -ENOENT;
+        }
+    }
+    /* Also closes the node's link: it pairs again at its next connection
+     * if its window is open, else it is refused and backs off. */
+    rc = bt_unpair(BT_ID_DEFAULT, all ? NULL : &a);
+    key = k_spin_lock(&s_lock);
+    pp_clear(&s_backoff, all ? NULL : addr, type);
+    save = pp_seen_forget(&s_seen, all ? NULL : addr, type);
+    k_spin_unlock(&s_lock, key);
+    if (save)
+    {
+        prv_seen_work(&s_seen_work);
+    }
+    *left = (uint8_t)prv_bond_count();
+    LOG_INF("R_UNPAIR %s: %d, %u bond(s) left", all ? "all" : "one", rc,
+            (unsigned int)*left);
+    prv_scan_kick();
+    return (int32_t)rc;
 }
 
 /* Download start or end: ask the other links for their interval

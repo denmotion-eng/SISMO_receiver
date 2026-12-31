@@ -1,7 +1,7 @@
 /**
  * @file    proto_defs.h
  * @note    Copied unchanged from SISMO_node src/protocol/proto_defs.h
- *          (commit 07382d5, unchanged at a5185e0). Change it there first.
+ *          (commit 786576a, node protocol 3). Change it there first.
  * @brief   Command IDs and status codes (docs/protocol.md 4 and 5).
  */
 
@@ -9,8 +9,22 @@
 #define PROTO_DEFS_H
 
 /* 2 (step 9b): SYNC_BEACON in 20 bytes only, REC_START and REC_START_ALL
- * with start_flags (docs/protocol.md 5.2 and 5.5). */
-#define PROTO_VERSION              (2U)
+ * with start_flags (docs/protocol.md 5.2 and 5.5).
+ * 3 (step 10a): PAIR_OPEN, BOND_LIST, UNPAIR and USB_ONLY (docs/protocol.md
+ * 5.8, docs/security.md 4). */
+#define PROTO_VERSION              (3U)
+
+/* PAIR_OPEN window, seconds (step 10a). */
+#define PROTO_PAIR_WINDOW_MAX_S    (600U)
+/* BOND_LIST: bonds a node keeps (SEC-2), and an address entry's length. */
+#define PROTO_BONDS_MAX            (3U)
+#define PROTO_BT_ADDR_LEN          (7U)     /* u8[6] address, u8 type */
+/* UNPAIR address type that means every bond. */
+#define PROTO_UNPAIR_ALL           (0xFFU)
+/* BOND_LIST link_security. */
+#define PROTO_LINK_NONE            (0U)
+#define PROTO_LINK_ENCRYPTED       (1U)
+#define PROTO_LINK_BONDED          (2U)
 
 /* SYNC_BEACON payload (20 bytes, step 9b). */
 #define PROTO_BEACON_LEN           (20U)
@@ -61,6 +75,10 @@
 #define PROTO_CMD_REBOOT            (0x60U)
 #define PROTO_CMD_ENTER_DFU         (0x61U)
 
+#define PROTO_CMD_PAIR_OPEN         (0x70U)
+#define PROTO_CMD_BOND_LIST         (0x71U)
+#define PROTO_CMD_UNPAIR            (0x72U)
+
 #define PROTO_EVT_PREVIEW_FFT       (0xE0U)
 #define PROTO_EVT_PREVIEW_RAW       (0xE1U)
 #define PROTO_EVT_BULK_DATA         (0xE2U)
@@ -84,6 +102,7 @@
 #define PROTO_ST_BUSY               (0x0DU)
 #define PROTO_ST_NOT_SYNCED         (0x0EU)
 #define PROTO_ST_INTERNAL           (0x0FU)
+#define PROTO_ST_USB_ONLY           (0x10U)
 
 /* ---- Constants --------------------------------------------------------- */
 

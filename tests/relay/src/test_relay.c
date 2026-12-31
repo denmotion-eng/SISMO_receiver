@@ -378,7 +378,7 @@ ZTEST(payloads, test_version)
 ZTEST(payloads, test_status)
 {
     relay_status_t st;
-    uint8_t        out[192];
+    uint8_t        out[RELAY_STATUS_MAX + 8U];
     const uint8_t *n = &out[3];
 
     (void)memset(&st, 0, sizeof(st));
@@ -398,13 +398,21 @@ ZTEST(payloads, test_status)
     st.node[0].att_mtu         = 498U;
     st.node[0].events_forwarded = 0x01020304UL;
     st.node[0].events_dropped  = 7U;
+    st.node[0].security        = RELAY_SEC_BONDED;
     st.dup_count = 1U;
     st.dup[0].node_id      = 1U;
     st.dup[0].bt_addr[0]   = 0xAAU;
     st.dup[0].bt_addr_type = 1U;
 
+    st.refused_count = 1U;
+    st.refused[0].node_id      = 2U;
+    st.refused[0].bt_addr[0]   = 0xBBU;
+    st.refused[0].bt_addr[5]   = 0xCCU;
+    st.refused[0].bt_addr_type = 1U;
+    st.refused[0].pair_error   = 0xFEU;
+
     zassert_equal(relay_pack_status(&st, out, sizeof(out)),
-                  3U + 26U + 1U + 8U + 1U, "length");
+                  3U + 27U + 1U + 8U + 1U + 1U + 9U, "length");
     zassert_equal(out[1], 1U, "scanning");
     zassert_equal(out[2], 1U, "count");
     zassert_equal(n[1], 1U, "node_id");
@@ -420,19 +428,31 @@ ZTEST(payloads, test_status)
     zassert_equal(n[20], 0x01U, "forwarded msb");
     zassert_equal(n[21], 7U, "dropped");
     zassert_equal(n[25], 2U, "sync_state");
-    zassert_equal(out[29], 1U, "dup_count");
-    zassert_equal(out[30], 1U, "dup node_id");
-    zassert_equal(out[31], 0xAAU, "dup addr");
-    zassert_equal(out[37], 1U, "dup type");
-    zassert_equal(out[38], 0U, "no last start-all");
+    zassert_equal(n[26], RELAY_SEC_BONDED, "security (R8)");
+    zassert_equal(out[30], 1U, "dup_count");
+    zassert_equal(out[31], 1U, "dup node_id");
+    zassert_equal(out[32], 0xAAU, "dup addr");
+    zassert_equal(out[38], 1U, "dup type");
+    zassert_equal(out[39], 0U, "no last start-all");
+    zassert_equal(out[40], 1U, "refused_count");
+    zassert_equal(out[41], 2U, "refused node_id");
+    zassert_equal(out[42], 0xBBU, "refused addr lsb");
+    zassert_equal(out[47], 0xCCU, "refused addr msb");
+    zassert_equal(out[48], 1U, "refused type");
+    zassert_equal(out[49], 0xFEU, "pair_error");
 
-    /* All entries and a last start-all of 4 nodes: 141 + 27 bytes. */
-    st.count     = 4U;
-    st.dup_count = 4U;
-    st.last_len  = (uint8_t)sizeof(st.last);
+    /* Every entry, a last start-all of 4 nodes and 4 refused: 209. */
+    st.count         = 4U;
+    st.dup_count     = 4U;
+    st.refused_count = 4U;
+    st.last_len      = (uint8_t)sizeof(st.last);
     zassert_equal(sizeof(st.last), 27U, "");
-    zassert_equal(relay_pack_status(&st, out, sizeof(out)), 168U, "max");
-    zassert_equal(relay_pack_status(&st, out, 167U), 0U, "too small");
+    zassert_equal(RELAY_STATUS_MAX, 209U, "");
+    zassert_equal(relay_pack_status(&st, out, sizeof(out)), 209U, "max");
+    zassert_equal(relay_pack_status(&st, out, 208U), 0U, "too small");
+    st.refused_count = 5U;
+    zassert_equal(relay_pack_status(&st, out, sizeof(out)), 0U, "5 refused");
+    st.refused_count = 0U;
     st.count = 5U;
     zassert_equal(relay_pack_status(&st, out, sizeof(out)), 0U, "5 nodes");
 }
@@ -441,12 +461,65 @@ ZTEST(payloads, test_node_state)
 {
     uint8_t out[RELAY_NODE_STATE_LEN];
 
-    zassert_equal(relay_pack_node_state(3U, 0U, 0U, 0x08U, 2U, 0xFFU, out),
-                  6U, "length");
+    zassert_equal(relay_pack_node_state(3U, 0U, 0U, 0x3EU, 2U, 0xFFU,
+                                        RELAY_SEC_NONE, 0xFEU, out),
+                  8U, "length");
     zassert_equal(out[0], 3U, "node");
-    zassert_equal(out[3], 0x08U, "reason");
+    zassert_equal(out[3], 0x3EU, "reason");
     zassert_equal(out[4], 2U, "wheel");
     zassert_equal(out[5], 0xFFU, "sync_state not known");
+    zassert_equal(out[6], RELAY_SEC_NONE, "security");
+    zassert_equal(out[7], 0xFEU, "pair_error: no connection");
+}
+
+/* ---- R8 additions ------------------------------------------------------ */
+
+ZTEST(payloads, test_bonds)
+{
+    relay_bond_t b[RELAY_BONDS_MAX + 1U];
+    uint8_t      out[RELAY_BONDS_PAYLOAD_MAX];
+
+    (void)memset(b, 0, sizeof(b));
+    zassert_equal(relay_pack_bonds(NULL, 0U, out), 2U, "none");
+    zassert_equal(out[0], 0U, "count");
+    zassert_equal(out[1], RELAY_BONDS_MAX, "max");
+    b[0].bt_addr[0]   = 0x11U;
+    b[0].bt_addr[5]   = 0x66U;
+    b[0].bt_addr_type = 1U;
+    b[0].node_id      = 3U;
+    b[1].node_id      = 0U;   /* not seen yet */
+    zassert_equal(relay_pack_bonds(b, 2U, out), 18U, "two");
+    zassert_equal(out[0], 2U, "count");
+    zassert_equal(out[2], 0x11U, "addr lsb");
+    zassert_equal(out[7], 0x66U, "addr msb");
+    zassert_equal(out[8], 1U, "type");
+    zassert_equal(out[9], 3U, "node_id");
+    zassert_equal(out[17], 0U, "unknown node_id");
+    zassert_equal(relay_pack_bonds(b, RELAY_BONDS_MAX, out),
+                  RELAY_BONDS_PAYLOAD_MAX, "full");
+    zassert_equal(relay_pack_bonds(b, RELAY_BONDS_MAX + 1U, out), 0U, "9");
+}
+
+ZTEST(payloads, test_parse_unpair)
+{
+    uint8_t pl[8] = { 1, 2, 3, 4, 5, 6, 1, 0 };
+    uint8_t addr[6];
+    uint8_t type = 0xAAU;
+
+    zassert_equal(relay_parse_unpair(pl, 7U, addr, &type), 0U, "");
+    zassert_mem_equal(addr, pl, 6U, "");
+    zassert_equal(type, 1U, "");
+    pl[6] = RELAY_UNPAIR_ALL;
+    zassert_equal(relay_parse_unpair(pl, 7U, addr, &type), 0U, "all");
+    zassert_equal(type, RELAY_UNPAIR_ALL, "");
+    pl[6] = 2U;
+    zassert_equal(relay_parse_unpair(pl, 7U, addr, &type),
+                  PROTO_ST_BAD_PARAM, "type 2");
+    pl[6] = 0U;
+    zassert_equal(relay_parse_unpair(pl, 6U, addr, &type),
+                  PROTO_ST_BAD_LENGTH, "short");
+    zassert_equal(relay_parse_unpair(pl, 8U, addr, &type),
+                  PROTO_ST_BAD_LENGTH, "long");
 }
 
 /* ---- R5 additions ------------------------------------------------------ */

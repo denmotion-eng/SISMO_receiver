@@ -4,7 +4,7 @@
  *          discover the SISMO service and subscribe (step R3), frames to
  *          and from the relay (R4), up to 4 nodes, node list, R_SCAN and
  *          the interval policy (R5), the polls of REC_STATUS and GET_TIME
- *          (R6).
+ *          (R6), bonding first in the link set-up (R8).
  *
  * Style: BARR-C naming, MISRA-inspired subset.
  */
@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "node_table.h"
+#include "pair_policy.h"
 
 /** Notification channels of the SISMO service. */
 typedef enum
@@ -31,6 +32,11 @@ typedef enum
 #define CENTRAL_LS_CONNECTING   (0U)
 #define CENTRAL_LS_SETUP        (1U)
 #define CENTRAL_LS_READY        (2U)
+
+/** Link security (step R8; the node's BOND_LIST link_security). */
+#define CENTRAL_SEC_NONE        (0U)
+#define CENTRAL_SEC_ENCRYPTED   (1U)
+#define CENTRAL_SEC_BONDED      (2U)
 
 /** A SISMO advertiser seen during R_SCAN (R_SCAN_RESULT). */
 typedef struct
@@ -55,10 +61,13 @@ typedef struct
                   uint16_t len);
     /** A link finished setting up (ready true; wheel from GET_IDENTITY,
      *  sync_state from GET_TIME), a ready link's sync_state changed
-     *  (ready true again, step R6), or a ready link ended (HCI reason;
-     *  sync_state NT_SYNC_UNKNOWN). */
+     *  (ready true again, step R6), a ready link ended (HCI reason;
+     *  sync_state NT_SYNC_UNKNOWN), or a link in its set-up ended with a
+     *  pairing error (step R8: pair_error not 0). security: CENTRAL_SEC_*;
+     *  pair_error: 0, the Zephyr bt_security_err, or PP_ERR_NO_CONN. */
     void (*link)(uint8_t node_id, uint8_t slot, bool ready, uint8_t reason,
-                 uint8_t wheel, uint8_t sync_state);
+                 uint8_t wheel, uint8_t sync_state, uint8_t security,
+                 uint8_t pair_error);
     /** True if the host has (id, seq) in flight to that node. */
     bool (*seq_busy)(uint8_t node_id, uint8_t id, uint8_t seq);
     /** R_SCAN: a SISMO advertiser, once per scan. */
@@ -97,7 +106,16 @@ typedef struct
     uint16_t att_mtu;
     uint8_t  sync_state;       /**< Node GET_TIME, NT_SYNC_UNKNOWN until
                                     read (polled every 2 s, step R6)     */
+    uint8_t  security;         /**< CENTRAL_SEC_* (step R8)              */
 } central_link_info_t;
+
+/** One of the receiver's bonds (R_GET_BONDS, step R8). */
+typedef struct
+{
+    uint8_t bt_addr[6];        /**< Little-endian                        */
+    uint8_t bt_addr_type;      /**< 0 public, 1 random                   */
+    uint8_t node_id;           /**< Last seen at the address, 0 unknown  */
+} central_bond_t;
 
 /** A ready node's clock, as the receiver last read it (R7, RP-14). */
 typedef struct
@@ -173,6 +191,24 @@ bool central_scanning(void);
 
 /** Duplicate node IDs seen (section 6). @return how many (at most cap). */
 size_t central_dups(nt_dup_t *out, size_t cap);
+
+/** Nodes in their 60 s back-off after a refusal (step R8). @return count. */
+size_t central_refused(pp_refused_t *out, size_t cap);
+
+/** The receiver's bonds (step R8). @return how many (at most cap). */
+size_t central_bonds(central_bond_t *out, size_t cap);
+
+/**
+ * @brief  Delete the receiver's bond with a node and disconnect it
+ *         (R_UNPAIR, step R8); its back-off ends too, so it pairs again at
+ *         its next connection if its pairing window is open.
+ *
+ * @param addr  Little-endian address; ignored for every bond.
+ * @param type  0 public, 1 random, PP_UNPAIR_ALL every bond.
+ * @param left  Bonds left.
+ * @return 0, -ENOENT if no bond has this address, or the settings error.
+ */
+int32_t central_unpair(const uint8_t *addr, uint8_t type, uint8_t *left);
 
 /**
  * @brief  The node downloading now (0: none). The other nodes get a longer

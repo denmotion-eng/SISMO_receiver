@@ -397,7 +397,8 @@ uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
     const relay_node_entry_t *n;
 
     if ((st == NULL) || (out == NULL) || (st->count > RELAY_MAX_NODES) ||
-        (st->dup_count > RELAY_MAX_DUPS))
+        (st->dup_count > RELAY_MAX_DUPS) ||
+        (st->refused_count > RELAY_MAX_REFUSED))
     {
         return 0U;
     }
@@ -407,7 +408,8 @@ uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
     }
     need = 5U + ((size_t)st->count * RELAY_NODE_ENTRY_LEN) +
            ((size_t)st->dup_count * RELAY_DUP_ENTRY_LEN) +
-           (size_t)st->last_len;
+           (size_t)st->last_len + 1U +
+           ((size_t)st->refused_count * RELAY_REFUSED_ENTRY_LEN);
     if (cap < need)
     {
         return 0U;
@@ -434,6 +436,7 @@ uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
         le_put_u32(&out[o + 17U], n->events_forwarded);
         le_put_u32(&out[o + 21U], n->events_dropped);
         out[o + 25U] = n->sync_state;
+        out[o + 26U] = n->security;
         o += RELAY_NODE_ENTRY_LEN;
     }
     out[o] = st->dup_count;
@@ -449,12 +452,23 @@ uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
     o++;
     (void)memcpy(&out[o], st->last, st->last_len);
     o += st->last_len;
+    out[o] = st->refused_count;
+    o++;
+    for (i = 0U; i < (uint32_t)st->refused_count; i++)
+    {
+        out[o] = st->refused[i].node_id;
+        (void)memcpy(&out[o + 1U], st->refused[i].bt_addr, 6U);
+        out[o + 7U] = st->refused[i].bt_addr_type;
+        out[o + 8U] = st->refused[i].pair_error;
+        o += RELAY_REFUSED_ENTRY_LEN;
+    }
     return (uint16_t)o;
 }
 
 uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
                                uint8_t link_state, uint8_t reason,
                                uint8_t wheel, uint8_t sync_state,
+                               uint8_t security, uint8_t pair_error,
                                uint8_t *out)
 {
     if (out == NULL)
@@ -467,7 +481,47 @@ uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
     out[3] = reason;
     out[4] = wheel;
     out[5] = sync_state;
+    out[6] = security;
+    out[7] = pair_error;
     return (uint16_t)RELAY_NODE_STATE_LEN;
+}
+
+uint16_t relay_pack_bonds(const relay_bond_t *b, size_t count, uint8_t *out)
+{
+    size_t o = 2U;
+    size_t i;
+
+    if ((out == NULL) || (count > RELAY_BONDS_MAX) ||
+        ((b == NULL) && (count > 0U)))
+    {
+        return 0U;
+    }
+    out[0] = (uint8_t)count;
+    out[1] = (uint8_t)RELAY_BONDS_MAX;
+    for (i = 0U; i < count; i++)
+    {
+        (void)memcpy(&out[o], b[i].bt_addr, 6U);
+        out[o + 6U] = b[i].bt_addr_type;
+        out[o + 7U] = b[i].node_id;
+        o += RELAY_BOND_ENTRY_LEN;
+    }
+    return (uint16_t)o;
+}
+
+uint8_t relay_parse_unpair(const uint8_t *payload, uint16_t len,
+                           uint8_t *addr, uint8_t *type)
+{
+    if ((payload == NULL) || (addr == NULL) || (type == NULL) || (len != 7U))
+    {
+        return (uint8_t)PROTO_ST_BAD_LENGTH;
+    }
+    if ((payload[6] > 1U) && (payload[6] != RELAY_UNPAIR_ALL))
+    {
+        return (uint8_t)PROTO_ST_BAD_PARAM;
+    }
+    (void)memcpy(addr, payload, 6U);
+    *type = payload[6];
+    return 0U;
 }
 
 uint16_t relay_pack_scan_result(const uint8_t *bt_addr, uint8_t addr_type,

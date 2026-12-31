@@ -46,6 +46,8 @@ extern "C" {
 #define RELAY_CMD_R_SET_NODES   (0x84U)
 #define RELAY_CMD_R_SET_TIME    (0x85U)
 #define RELAY_CMD_R_GET_TIME    (0x86U)
+#define RELAY_CMD_R_GET_BONDS   (0x87U)
+#define RELAY_CMD_R_UNPAIR      (0x88U)
 #define RELAY_CMD_R_REBOOT      (0x8EU)
 #define RELAY_CMD_R_ENTER_UF2   (0x8FU)
 
@@ -57,7 +59,10 @@ extern "C" {
  * R_GET_STATUS and R_NODE_STATE (6 bytes). */
 /* 3 from R7: R_START_RESULT, the last start-all in R_GET_STATUS,
  * NO_CLOCK. */
-#define RELAY_PROTOCOL_VERSION  (3U)
+/* 4 from R8: security and pair_error in R_NODE_STATE (8 bytes), security in
+ * the R_GET_STATUS node entries (27 bytes) and its refused list,
+ * R_GET_BONDS, R_UNPAIR (SISMO_node docs/security.md 5). */
+#define RELAY_PROTOCOL_VERSION  (4U)
 
 /* ---- Sizes (section 2.2) ----------------------------------------------- */
 
@@ -79,10 +84,13 @@ extern "C" {
 #define RELAY_TRACK_MAX         (16U)
 
 /** R_GET_STATUS: node entry and duplicate entry sizes. */
-#define RELAY_NODE_ENTRY_LEN    (26U)
+#define RELAY_NODE_ENTRY_LEN    (27U)
 #define RELAY_DUP_ENTRY_LEN     (8U)
 #define RELAY_MAX_NODES         (4U)
 #define RELAY_MAX_DUPS          (4U)
+/** R_GET_STATUS: refused entry size, and how many (R8). */
+#define RELAY_REFUSED_ENTRY_LEN (9U)
+#define RELAY_MAX_REFUSED       (4U)
 
 /* ---- Envelope ---------------------------------------------------------- */
 
@@ -240,6 +248,7 @@ typedef struct
     uint32_t events_forwarded;
     uint32_t events_dropped;
     uint8_t  sync_state;      /**< Node GET_TIME; 0xFF not known (R6) */
+    uint8_t  security;        /**< RELAY_SEC_* (R8)                  */
 } relay_node_entry_t;
 
 typedef struct
@@ -248,6 +257,15 @@ typedef struct
     uint8_t bt_addr[6];
     uint8_t bt_addr_type;
 } relay_dup_entry_t;
+
+/** A node in its 60 s back-off after a refusal (R8). */
+typedef struct
+{
+    uint8_t node_id;
+    uint8_t bt_addr[6];
+    uint8_t bt_addr_type;
+    uint8_t pair_error;      /**< As in R_NODE_STATE */
+} relay_refused_entry_t;
 
 typedef struct
 {
@@ -261,23 +279,66 @@ typedef struct
      *  last_len 0 if none since boot. */
     uint8_t                   last_len;
     uint8_t                   last[4U + 15U + (2U * RELAY_MAX_NODES)];
+    uint8_t                   refused_count;
+    relay_refused_entry_t     refused[RELAY_MAX_REFUSED];
 } relay_status_t;
 
 /**
  * Pack the R_GET_STATUS response.
- * @return payload length, or 0 if count or dup_count is too large or cap
- *         is too small.
+ * @return payload length, or 0 if count, dup_count or refused_count is too
+ *         large or cap is too small.
  */
 uint16_t relay_pack_status(const relay_status_t *st, uint8_t *out,
                            size_t cap);
 
-#define RELAY_NODE_STATE_LEN    (6U)
+/** Link security (R8), as the node's BOND_LIST link_security. */
+#define RELAY_SEC_NONE          (0U)
+#define RELAY_SEC_ENCRYPTED     (1U)
+#define RELAY_SEC_BONDED        (2U)
 
-/** R_NODE_STATE payload (6 bytes; sync_state from R6). */
+/** Largest R_GET_STATUS payload: 5 + 4 x 27 + 4 x 8 + 27 + 1 + 4 x 9. */
+#define RELAY_STATUS_MAX        (5U + (RELAY_MAX_NODES * RELAY_NODE_ENTRY_LEN) + \
+                                 (RELAY_MAX_DUPS * RELAY_DUP_ENTRY_LEN) + \
+                                 (4U + RELAY_START_RESULT_MAX) + 1U + \
+                                 (RELAY_MAX_REFUSED * RELAY_REFUSED_ENTRY_LEN))
+
+#define RELAY_NODE_STATE_LEN    (8U)
+
+/** R_NODE_STATE payload (8 bytes; sync_state from R6, security and
+ *  pair_error from R8). */
 uint16_t relay_pack_node_state(uint8_t node_id, uint8_t slot,
                                uint8_t link_state, uint8_t reason,
                                uint8_t wheel, uint8_t sync_state,
+                               uint8_t security, uint8_t pair_error,
                                uint8_t *out);
+
+/* ---- Bonds (section 5, step R8) ---------------------------------------- */
+
+/** The receiver's bonds (CONFIG_BT_MAX_PAIRED). */
+#define RELAY_BONDS_MAX         (8U)
+#define RELAY_BOND_ENTRY_LEN    (8U)
+#define RELAY_BONDS_PAYLOAD_MAX (2U + (RELAY_BONDS_MAX * RELAY_BOND_ENTRY_LEN))
+/** R_UNPAIR bt_addr_type: every bond. */
+#define RELAY_UNPAIR_ALL        (0xFFU)
+
+typedef struct
+{
+    uint8_t bt_addr[6];
+    uint8_t bt_addr_type;   /**< 0 public, 1 random */
+    uint8_t node_id;        /**< Last seen at that address, 0 unknown */
+} relay_bond_t;
+
+/** R_GET_BONDS payload: u8 count, u8 max, count x (addr, type, node_id).
+ *  @return length, or 0 if count is over RELAY_BONDS_MAX. */
+uint16_t relay_pack_bonds(const relay_bond_t *b, size_t count, uint8_t *out);
+
+/**
+ * Check an R_UNPAIR payload: u8[6] bt_addr, u8 bt_addr_type (0, 1, or 0xFF
+ * every bond).
+ * @return 0 (addr and *type set), PROTO_ST_BAD_LENGTH or PROTO_ST_BAD_PARAM.
+ */
+uint8_t relay_parse_unpair(const uint8_t *payload, uint16_t len,
+                           uint8_t *addr, uint8_t *type);
 
 /** R_SCAN_RESULT payload: addr 6, type, rssi, node_id, flags, name 16. */
 #define RELAY_SCAN_RESULT_LEN   (26U)

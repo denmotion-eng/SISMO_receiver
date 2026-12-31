@@ -5,8 +5,9 @@ approved v1 (`docs/relay_protocol.md`); R3 done (BLE central, one node); R4 done
 relay, one node); R5 done on one DK (several nodes; 4 at once still to test); R6 done
 on one DK with node step 9 (time sync: 2.7 µs rms between receiver and node, measured
 with a wire; real GPS and 4 nodes still to test); R7 done on one DK (scheduled start
-all; 4 nodes still to test).
-Next: R8, with node step 10.**
+all; 4 nodes still to test); R8 done on one DK with node step 10a (bonding; relay
+protocol 4; 4 nodes still to test).
+Next: to be set by Denis (node step 10b, MCUboot and DFU, is planned later).**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
@@ -277,6 +278,56 @@ Steps are numbered R1… so they are not confused with the node's steps.
    node; node step 10 split, bonding (10a) now with R8, MCUboot and DFU (10b) later.
    **Design approved by Denis (2026-12-30)** (SISMO_node `docs/security.md`, node
    protocol 3 and relay protocol 4).
+   **Done (2026-12-30, DK node 1 with SISMO_node step 10a, `786576a`):**
+   - **Link set-up** (`src/central/central.c`): security level 2 first, then MTU,
+     data length, discovery and subscriptions as before. A bonded node encrypts with
+     the stored key; a new one pairs (LE Secure Connections, Just Works). Bonds in
+     settings (`CONFIG_BT_MAX_PAIRED` 8), loaded after `bt_enable()`; subscriptions
+     volatile, so they end with the link as before. With security first, the node's
+     own MTU exchange is over when the receiver asks (`-EALREADY`): the receiver then
+     goes straight to discovery.
+   - **Policy** (`src/central/pair_policy.c`, host-tested): a refusal or a link that
+     never establishes (0x3E: the node's accept list filters the receiver out) backs
+     that address off for 60 s; key missing deletes the receiver's bond and pairs
+     again at the next connection; a link lost after encryption is an ordinary loss.
+     The node ID last seen at each bonded address is kept in settings
+     (`sismo/bondids`) for `R_GET_BONDS`.
+   - **Relay protocol 4** (`docs/relay_protocol.md` 5, 5.1 and 6.1): `R_NODE_STATE`
+     8 bytes (`security`, `pair_error`; also sent when a set-up ends with a pairing
+     error), `security` in the `R_GET_STATUS` node entries (27 bytes) and the refused
+     list after the last start-all, `R_GET_BONDS` (0x87), `R_UNPAIR` (0x88). The
+     receiver's `proto_defs.h` copy is node protocol 3.
+   - **PC tool** (SISMO_node `tools/sismo_dl.py`): `receiver --bonds`,
+     `--unpair ADDR [--type]`, `--unpair-all`; the status and `R_NODE_STATE` print the
+     security, the pairing error and the refused nodes; relay protocol 1 to 4 parsed.
+   - Fixed on the way: the "ATT MTU 0 (max frame 4294967293)" log after a failed
+     exchange.
+   **Measured (bench, DK about 1 m):**
+   - First pairing (node window open): connection to encrypted and bonded 0.52 s,
+     connection to ready 1.71 s; the node's window closed after the bond.
+   - Bonded reconnect: after a receiver reboot (UF2 update kept the bond), ready
+     1.52 s after boot (R5 1.44 s); after a node reset, 1.81–2.12 s from the loss to
+     ready (3 runs; R5 1.47 s). Encryption takes 181 ms of it each time.
+   - Refusals: with the node's window closed and no bond for the receiver, the link
+     ends with 0x3E, `pair_error` 0xFE, retried exactly 60 s later. Node `unpair` of
+     the receiver, then window open: at the next try "key missing" (2), the receiver
+     deleted its bond and paired again in 0.52 s. `R_UNPAIR` on the receiver: the node
+     (window closed) refuses the new pairing, seen as error 9; it pairs again once the
+     node's window opens. `R_UNPAIR` of an unknown address: `NOT_FOUND`.
+   - Download of the 1.2 MB session through the receiver, encrypted: 143 kB/s (3 runs,
+     all blocks good; R5 132–135 kB/s). Preview 60 s: 311 events, 0 lost, 1,396 B/s
+     (raw mode).
+   - Wire (TS-6 set-up, bench images with `pulse.conf`, shortened run): sync is
+     unchanged by encryption. Locked 3 min 3.87 µs rms, worst 9.25 µs (R6: 30 min
+     2.73 µs rms, worst 9.5 µs); during a download 1.39 µs rms (R6 1.36); 30 s holdover
+     within 5.3 µs.
+   - The PC over BLE (node 10a): pairs in a window, reconnects bonded; Windows uses
+     its public address (`F0:68:E3:6E:51:A7`), no resolvable address to resolve.
+   - Build: flash 302,496 B (+45,956 against R7's 256,540), RAM 103,512 B (+8,164).
+     Host tests 109 (was 92); PC tool 29 (was 26).
+   **Not tested:** 4 nodes, each with its own bond; the receiver's bond table full
+   (8); a node at protocol 2 (no SMP) no longer gets past the set-up (refused, backs
+   off).
 
 ## 6. Rules for working on this repo
 

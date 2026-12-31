@@ -5,7 +5,10 @@ RP-9 to RP-12 added the same day; RP-13, GPS quality in `R_SET_TIME`, added 2026
 `R_SET_TIME` and `R_GET_TIME` answered `UNSUPPORTED` until then; RP-14, per-node `sync_state` and
 the all-or-none `REC_START_ALL`, added the same day. `R_NODE_STATE` grows by one byte, so
 `relay_protocol_version` becomes 2 with R6). RP-15 (R7, 2026-12-30): `R_START_RESULT`, the last
-start-all in `R_GET_STATUS` and `NO_CLOCK`, so `relay_protocol_version` 3).
+start-all in `R_GET_STATUS` and `NO_CLOCK`, so `relay_protocol_version` 3). Relay protocol 4 (R8,
+2026-12-30, design approved in SISMO_node `docs/security.md` section 5): bonding with the nodes,
+`security` and `pair_error` in `R_NODE_STATE`, `security` and the refused nodes in
+`R_GET_STATUS`, `R_GET_BONDS` and `R_UNPAIR`.
 Implementation starts in step R4. The decisions **RP-n** are listed in section 10. The clock
 details (section 7) are designed in R6 with node step 9.
 
@@ -212,7 +215,7 @@ Target: the BLE rate measured with the PC (131–142 kB/s), measured through the
 Requests and responses use the node frame format; IDs 0x80–0xBF are requests and 0xF0–0xFF
 events, so they never overlap the node's IDs. State-changing commands (`R_SCAN`, `R_SET_NODES`,
 `R_SET_TIME`, `R_REBOOT`, `R_ENTER_UF2`) follow the node's retry rule: a repeated `(id, seq)`
-within 5 s gets the stored response and is not run again.
+within 5 s gets the stored response and is not run again; `R_UNPAIR` (R8) too.
 
 | ID | Name | Request | Response |
 | --- | --- | --- | --- |
@@ -223,20 +226,25 @@ within 5 s gets the stored response and is not run again.
 | 0x84 | `R_SET_NODES` | u8 `count` (0–8), u8 `node_id` × `count` | — |
 | 0x85 | `R_SET_TIME` | i64 `utc_us`, u8 `mode` (0 step to GPS, 1 GPS sample, 2 host clock), u8 `fix_type`, u8 `num_sv`, u8 `gps_flags`, u32 `t_acc_ns` (GPS quality, section 7) | i32 `offset_us`, u8 `applied`, u8 `gps_quality` |
 | 0x86 | `R_GET_TIME` | — | see below |
+| 0x87 | `R_GET_BONDS` | — | u8 `count`, u8 `max` (8), `count` × (u8[6] `bt_addr`, u8 `bt_addr_type`, u8 `node_id` last seen at that address, 0 unknown) |
+| 0x88 | `R_UNPAIR` | u8[6] `bt_addr`, u8 `bt_addr_type` (0xFF: every bond) | u8 bonds `left` |
 | 0x8E | `R_REBOOT` | — | — |
 | 0x8F | `R_ENTER_UF2` | — | — |
 
 **`R_GET_VERSION`** response: u8 `major`, u8 `minor`, u8 `patch`, u8 `relay_protocol_version`
-(1 in R4 and R5, 2 from R6), char[8] `extra`, char[8] `git_hash`, u16 `max_envelope_len` (host to
+(1 in R4 and R5, 2 from R6, 3 from R7, 4 from R8), char[8] `extra`, char[8] `git_hash`, u16 `max_envelope_len` (host to
 receiver: 65), u8
 `max_nodes` (4). Same layout as the node's `GET_VERSION`, plus `max_nodes`.
 
 **`R_GET_STATUS`** response: u8 `clock_state` (as `R_GET_TIME`), u8 `scanning`, u8 `count`, then
-`count` node entries of 26 bytes, one per connected or connecting node, then u8 `dup_count` and
-`dup_count` duplicate entries of 8 bytes (below), then u8 `last_len` and the last start-all:
-u32 `age_ms` (since its `R_START_RESULT`) and that event's payload, `last_len` bytes in all, 0 if
-there was none since boot (relay protocol 3, RP-15). At most 4 + 4 entries and 4 nodes in the
-last start-all: 168 bytes. A host that reconnects reads there whether the last start split.
+`count` node entries of 27 bytes (26 before relay protocol 4), one per connected or connecting
+node, then u8 `dup_count` and `dup_count` duplicate entries of 8 bytes (below), then u8
+`last_len` and the last start-all: u32 `age_ms` (since its `R_START_RESULT`) and that event's
+payload, `last_len` bytes in all, 0 if there was none since boot (relay protocol 3, RP-15), then
+(relay protocol 4) u8 `refused_count` and that many refused entries of 9 bytes (below). At most
+4 + 4 + 4 entries and 4 nodes in the last start-all: 209 bytes. A host that reconnects reads
+there whether the last start split. A host reads `relay_protocol_version` first: the entry
+size depends on it.
 
 Node entry:
 
@@ -255,6 +263,7 @@ Node entry:
 | u32 | `events_forwarded` | Node events sent to the host |
 | u32 | `events_dropped` | Node events dropped in the receiver (USB too slow) |
 | u8 | `sync_state` | The node's `GET_TIME` `sync_state`: 0 none, 1 acquiring, 2 locked; 0xFF not known yet. Read by the receiver (section 7, RP-14) |
+| u8 | `security` | Relay protocol 4: 0 not encrypted (still setting up), 1 encrypted, 2 encrypted and bonded (section 6.1) |
 
 Duplicate entry: a node seen advertising a `node_id` that a connected node already has, so it is
 not connected (section 6). Kept until the receiver reboots or the duplicate is not seen for 60 s.
@@ -264,6 +273,15 @@ not connected (section 6). Kept until the receiver reboots or the duplicate is n
 | u8 | `node_id` | |
 | u8[6] | `bt_addr` | Of the node not connected |
 | u8 | `bt_addr_type` | |
+
+Refused entry (relay protocol 4): a node in its 60 s back-off after a refusal (section 6.1).
+
+| Type | Field | Notes |
+| --- | --- | --- |
+| u8 | `node_id` | |
+| u8[6] | `bt_addr` | |
+| u8 | `bt_addr_type` | |
+| u8 | `pair_error` | As in `R_NODE_STATE` |
 
 The receiver sees duplicates while it scans: on `R_SCAN`, and on its own while a listed node is
 missing (section 6). With all 4 slots ready and no `R_SCAN`, it does not scan and sees none.
@@ -292,6 +310,13 @@ settings (section 6). An empty list means any SISMO node with a `node_id` from 1
 | u8 | `gps_quality` | Of the last GPS sample: 0 not usable, 1 usable, 2 good (section 7, GPS quality) |
 | u8 | `gps_good_run` | GPS samples in a row of quality 2, up to 255. The first step (mode 0) needs `M` (10) |
 
+**`R_GET_BONDS`, `R_UNPAIR`** (relay protocol 4): the receiver's own bonds with the nodes
+(section 6.1), so on its USB port only. `node_id` is the one last seen on a bonded link at that
+address, kept in settings with the bonds. `R_UNPAIR` deletes the bond (or every bond), closes
+that node's link and ends its back-off; `NOT_FOUND` if no bond has the address. The node keeps
+its own bond, but refuses any pairing while its window is closed (SISMO_node SEC-1), so the
+receiver pairs again only once the node's window is open (`pair --open` on the node's USB).
+
 **`R_ENTER_UF2`**: reboots into the UF2 bootloader, as a double-tap on reset does, so the ZUBoard
 or the PC can update the receiver without touching it (**RP-6**). The Adafruit bootloader enters
 UF2 mode when the application writes 0x57 to `GPREGRET` before resetting; checked on our board
@@ -301,7 +326,7 @@ in R4 (the `XIAO-SENSE` drive appears).
 
 | ID | Name | Payload |
 | --- | --- | --- |
-| 0xF0 | `R_NODE_STATE` | u8 `node_id`, u8 `slot`, u8 `link_state` (0 down, 2 ready), u8 `reason` (HCI disconnect reason when down, else 0), u8 `wheel`, u8 `sync_state` (as in `R_GET_STATUS`). Sent when a link goes ready or down, and when a ready node's `sync_state` changes (RP-14) |
+| 0xF0 | `R_NODE_STATE` | u8 `node_id`, u8 `slot`, u8 `link_state` (0 down, 2 ready), u8 `reason` (HCI disconnect reason when down, else 0), u8 `wheel`, u8 `sync_state` (as in `R_GET_STATUS`), u8 `security` and u8 `pair_error` (relay protocol 4, section 6.1; 8 bytes). Sent when a link goes ready or down, when a ready node's `sync_state` changes (RP-14), and (protocol 4) when a link ends in its set-up with a pairing error: then `link_state` 0 and `pair_error` not 0, for a node that was never announced ready |
 | 0xF1 | `R_SCAN_RESULT` | u8[6] `bt_addr`, u8 `bt_addr_type`, i8 `rssi_dbm`, u8 `node_id` (0 if the name is `SISMO`), u8 `flags` (bit 0 connected, bit 1 in the node list, bit 2 duplicate `node_id`), char[16] `name` |
 | 0xF2 | `R_START_RESULT` | u8 `req_seq` (the host's `REC_START_ALL` `seq`), u32 `session_id`, i64 `start_at_us`, u8 `outcome`, u8 `count`, then `count` × (u8 `node_id`, u8 `status`). Sent once per `REC_START_ALL` to 0xFF, after every node's answer (the node's or the receiver's on its behalf) or after 2 s. `status` is that answer's status, 0xFF if none came. `outcome`: 0 every node started; 1 none started (every node answered, none OK); 2 split: some started, some refused; 3 incomplete: a node never answered, so whether it started is not known. The host shows 2 and 3 to the user, with the nodes that did not start; the receiver does not stop the ones that did (RP-15) |
 
@@ -320,7 +345,30 @@ Decided (**RP-4**, was an open question in handoff §7):
   `R_GET_STATUS` (duplicate entries) and, during an `R_SCAN`, with the duplicate flag in
   `R_SCAN_RESULT`.
 - Once node step 10 adds bonding (RD-6), the bond replaces the name check; the list stays as the
-  selection of which bonded nodes to use.
+  selection of which bonded nodes to use (section 6.1).
+
+### 6.1 Bonding (step R8, relay protocol 4)
+
+Designed in SISMO_node `docs/security.md` section 5 (approved by Denis 2026-12-30); the node side
+is node step 10a (node protocol 3).
+
+- **Security first.** Right after a connection the receiver asks for security level 2: a bonded
+  node encrypts with the stored key; a new one pairs (LE Secure Connections, Just Works) and the
+  receiver keeps the bond in settings (up to 8). The MTU, data length, discovery and subscriptions
+  follow, as before. The receiver connects only to nodes its list allows (section 6), so it pairs
+  only with those (any SISMO node while the list is empty).
+- **Refusals back off.** A node that refuses pairing (its window is closed and it has no bond with
+  the receiver) or that never establishes the connection (its accept list filters the receiver
+  out) is not tried again for 60 s. It is reported in `R_NODE_STATE` (down, `pair_error`) and in
+  the refused entries of `R_GET_STATUS` while its back-off runs.
+- **Key missing.** A node that dropped its bond with the receiver (`unpair` on its USB): the
+  receiver deletes its own bond for that node, closes the link and pairs at the next connection.
+  That works only while the node's window is open; else the next try is refused and backs off.
+- `pair_error`: 0 none; else Zephyr's `bt_security_err`: 2 key missing, 6 pairing not allowed,
+  9 unspecified (what the receiver sees when the node refuses because its window is closed); 0xFE
+  no connection (the link ended with HCI 0x3E before encryption). A link that drops after it was
+  encrypted is an ordinary loss: no back-off.
+- **Replacing a receiver or a node:** SISMO_node `docs/security.md` section 5.
 
 ## 7. Clock and time beacon
 

@@ -19,7 +19,8 @@
  * Receiver commands: R_GET_VERSION, R_GET_STATUS, R_REBOOT, R_ENTER_UF2
  * (R4); R_SCAN, R_GET_NODES, R_SET_NODES (R5); R_SET_TIME, R_GET_TIME
  * (R6, the clock in timesync.c; a sample's arrival is stamped in the USB
- * ISR). A repeated (id, seq) of a state-changing command within 5 s is
+ * ISR); R_GET_BONDS, R_UNPAIR (R8, the receiver's bonds with the nodes).
+ * A repeated (id, seq) of a state-changing command within 5 s is
  * answered again without running it (section 5).
  *
  * Downloads: the relay tells the central which node downloads (section
@@ -67,6 +68,10 @@ LOG_MODULE_REGISTER(relay, LOG_LEVEL_INF);
  * (DFU_MAGIC_UF2_RESET), as a double-tap on reset does (RP-6). */
 #define RELAY_GPREGRET_UF2      (0x57U)
 #define RELAY_ISR_CHUNK         (64U)
+/* Receiver response payloads: R_GET_STATUS is the largest (R8). */
+#define RELAY_PL_MAX            (RELAY_STATUS_MAX)
+BUILD_ASSERT(RELAY_PL_MAX >= RELAY_BONDS_PAYLOAD_MAX, "R_GET_BONDS");
+BUILD_ASSERT(RELAY_PL_MAX >= RELAY_GET_TIME_LEN, "R_GET_TIME");
 
 /* ---- Types ------------------------------------------------------------- */
 
@@ -230,10 +235,12 @@ static uint16_t prv_build_status(uint8_t *out, size_t cap)
 {
     central_link_info_t li[RELAY_MAX_NODES];
     nt_dup_t            dups[RELAY_MAX_DUPS];
+    pp_refused_t        ref[RELAY_MAX_REFUSED];
     relay_node_entry_t *n;
     relay_node_ctr_t   *c;
     size_t              count = central_links(li, RELAY_MAX_NODES);
     size_t              ndup  = central_dups(dups, RELAY_MAX_DUPS);
+    size_t              nref  = central_refused(ref, RELAY_MAX_REFUSED);
     size_t              i;
 
     (void)memset(&s_status, 0, sizeof(s_status));
@@ -255,6 +262,7 @@ static uint16_t prv_build_status(uint8_t *out, size_t cap)
         n->phy             = li[i].phy;
         n->att_mtu         = li[i].att_mtu;
         n->sync_state      = li[i].sync_state;
+        n->security        = li[i].security;
         c = prv_ctr(li[i].node_id);
         if (c != NULL)
         {
@@ -276,6 +284,14 @@ static uint16_t prv_build_status(uint8_t *out, size_t cap)
         (void)memcpy(s_status.dup[i].bt_addr, dups[i].addr, 6U);
         s_status.dup[i].bt_addr_type = dups[i].addr_type;
     }
+    s_status.refused_count = (uint8_t)nref;
+    for (i = 0U; i < nref; i++)
+    {
+        s_status.refused[i].node_id      = ref[i].node_id;
+        (void)memcpy(s_status.refused[i].bt_addr, ref[i].addr, 6U);
+        s_status.refused[i].bt_addr_type = ref[i].addr_type;
+        s_status.refused[i].pair_error   = ref[i].pair_error;
+    }
     return relay_pack_status(&s_status, out, cap);
 }
 
@@ -286,6 +302,52 @@ static uint16_t prv_build_nodes(uint8_t *out, size_t cap)
 
     central_get_nodes(&l);
     return (uint16_t)nt_list_store(&l, out, cap);
+}
+
+/* R_GET_BONDS payload (R8). */
+static uint16_t prv_build_bonds(uint8_t *out)
+{
+    central_bond_t cb[RELAY_BONDS_MAX];
+    relay_bond_t   rb[RELAY_BONDS_MAX];
+    size_t         n = central_bonds(cb, ARRAY_SIZE(cb));
+    size_t         i;
+
+    for (i = 0U; i < n; i++)
+    {
+        (void)memcpy(rb[i].bt_addr, cb[i].bt_addr, 6U);
+        rb[i].bt_addr_type = cb[i].bt_addr_type;
+        rb[i].node_id      = cb[i].node_id;
+    }
+    return relay_pack_bonds(rb, n, out);
+}
+
+/* R_UNPAIR (R8): run, fill u8 left, return the status. */
+static uint8_t prv_unpair(const relay_env_t *e, uint8_t *pl, uint16_t *plen)
+{
+    uint8_t addr[6];
+    uint8_t type = 0U;
+    uint8_t left = 0U;
+    uint8_t st;
+    int32_t rc;
+
+    *plen = 0U;
+    st = relay_parse_unpair(e->payload, e->payload_len, addr, &type);
+    if (st != 0U)
+    {
+        return st;
+    }
+    rc = central_unpair(addr, type, &left);
+    if (rc == -ENOENT)
+    {
+        return (uint8_t)PROTO_ST_NOT_FOUND;
+    }
+    if (rc != 0)
+    {
+        return (uint8_t)PROTO_ST_FLASH_ERROR;   /* bond not deleted */
+    }
+    pl[0] = left;
+    *plen = 1U;
+    return (uint8_t)PROTO_ST_OK;
 }
 
 /* R_SCAN and R_SET_NODES: run, and return the status to answer. */
@@ -388,7 +450,7 @@ static void prv_receiver_cmd(const relay_env_t *e, bool have_t,
         (uint8_t)APP_PATCHLEVEL, STRINGIFY(APP_EXTRAVERSION),
         STRINGIFY(APP_BUILD_VERSION)
     };
-    uint8_t  pl[192];
+    uint8_t  pl[RELAY_PL_MAX];
     uint16_t plen   = 0U;
     uint8_t  st     = (uint8_t)PROTO_ST_OK;
     uint32_t now    = k_uptime_get_32();
@@ -455,6 +517,31 @@ static void prv_receiver_cmd(const relay_env_t *e, bool have_t,
                 st = prv_set_time(e, have_t, t_arr, pl, &plen);
                 relay_dedup_store(&s_dedup, e->id, e->seq, st, now);
                 relay_dedup_store_payload(&s_dedup, pl, plen);
+            }
+            break;
+        case RELAY_CMD_R_UNPAIR:
+            /* State-changing: a retry gets the stored response. */
+            if (relay_dedup_check(&s_dedup, e->id, e->seq, now, &st))
+            {
+                const uint8_t *sp = relay_dedup_payload(&s_dedup, &plen);
+
+                (void)memcpy(pl, sp, plen);
+            }
+            else
+            {
+                st = prv_unpair(e, pl, &plen);
+                relay_dedup_store(&s_dedup, e->id, e->seq, st, now);
+                relay_dedup_store_payload(&s_dedup, pl, plen);
+            }
+            break;
+        case RELAY_CMD_R_GET_BONDS:
+            if (e->payload_len != 0U)
+            {
+                st = (uint8_t)PROTO_ST_BAD_LENGTH;
+            }
+            else
+            {
+                plen = prv_build_bonds(pl);
             }
             break;
         case RELAY_CMD_R_GET_TIME:
@@ -1008,7 +1095,8 @@ static void prv_node_frame(uint8_t node_id, central_ch_t ch,
 }
 
 static void prv_node_link(uint8_t node_id, uint8_t slot, bool ready,
-                          uint8_t reason, uint8_t wheel, uint8_t sync_state)
+                          uint8_t reason, uint8_t wheel, uint8_t sync_state,
+                          uint8_t security, uint8_t pair_error)
 {
     relay_track_entry_t lost;
     uint8_t             pl[RELAY_NODE_STATE_LEN];
@@ -1030,7 +1118,7 @@ static void prv_node_link(uint8_t node_id, uint8_t slot, bool ready,
     plen = relay_pack_node_state(node_id, slot,
                                  ready ? CENTRAL_LS_READY : 0U,
                                  ready ? 0U : reason, wheel, sync_state,
-                                 pl);
+                                 security, pair_error, pl);
     prv_answer(&s_bt_out, RELAY_ADDR_RECEIVER, RELAY_EVT_R_NODE_STATE, seq,
                (uint8_t)PROTO_ST_OK, pl, plen);
     /* Every host request still in flight to that node: NODE_LOST now,
