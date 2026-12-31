@@ -269,8 +269,14 @@ Steps are numbered R1… so they are not confused with the node's steps.
    PC tool 24.
    **Not tested:** 4 nodes started together (the start spread between nodes
    is what R7 is for: needs more nodes); real GPS.
-8. **R8 — Bonding, with node step 10 (RD-6).** LE Secure Connections bonding;
+8. **R8 — Bonding, with node step 10a (RD-6).** LE Secure Connections bonding;
    the receiver keeps its bonds in settings. Measure the reconnect time.
+   **Decided by Denis (2026-12-30):** the receiver and the bench PC bond with each
+   node (up to 3 bonds on a node); a node's pairing window opens by USB command
+   (120 s) or for 5 min after power-up while it has no bond; one connection per
+   node; node step 10 split, bonding (10a) now with R8, MCUboot and DFU (10b) later.
+   **Design approved by Denis (2026-12-30)** (SISMO_node `docs/security.md`, node
+   protocol 3 and relay protocol 4).
 
 ## 6. Rules for working on this repo
 
