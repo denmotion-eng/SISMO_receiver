@@ -344,6 +344,9 @@ Steps are numbered R1… so they are not confused with the node's steps.
      failed to establish (0x3E) and the R8 policy backed off 60 s. On the board: 495 bytes
      pass, 496 refused, `ENTER_DFU` to 0xFF refused. Build: flash 302,612 B (+116),
      RAM 103,896 B (+384). Host tests 109 (more checks in two cases).
+   - Then the node asks for 7.5–15 ms while in DFU mode over BLE (decided by Denis): the
+     receiver gives 15 ms, upload 35.3 s (12.1 kB/s), back 17.8 s. The receiver does not slow
+     its other links during an update as it does during a download (to look at with 4 nodes).
 
 ## 6. Rules for working on this repo
 
