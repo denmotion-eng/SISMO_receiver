@@ -9,6 +9,10 @@ all; 4 nodes still to test); R8 done on one DK with node step 10a (bonding; rela
 protocol 4; 4 nodes still to test); node step 10b-3 (firmware update through the
 receiver) done on one DK, see after R8.
 Node step 10b (MCUboot and signed updates, app and network core) is done.
+SISMO_web uses the receiver (2027-01-01): nodes through it, and its clock set from the host
+clock only (decided by Denis: the R6 loop never locked on real GPS through NAV-PVT, see
+`docs/timesync.md` section 4 and SISMO_web `docs/receiver-clock/gps-vs-pc-clock.md`; GPS
+options to check with the 4 nodes and the ZUBoard).
 Next: to be set by Denis.**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.

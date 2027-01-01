@@ -134,6 +134,27 @@ again. Host-tested with the rest of the loop (simulated fixes that degrade and r
 - Host-tested on `native_sim` with simulated GPS samples (delay noise, crystal drift, gaps, a
   jumped fix).
 
+**Measured with real GPS (2027-01-01, SISMO_web step B): the loop never locks on NAV-PVT.** Full
+report, figures, scripts and data: SISMO_web `docs/receiver-clock/gps-vs-pc-clock.md`.
+
+- Two 8-minute runs through the same backend code from a rebooted receiver: the PC clock sent as
+  GPS locked in 194 s (rate settled at −0.7 ppm); real GPS (MIA-M10Q, indoor antenna) did not
+  lock in 468 s, its rate correction swinging from −233 to +91 ppm.
+- The average sample noise is the same (204 and 233 µs rms before the loop steers); the
+  difference is jumps of 1 to 7 ms in the samples. They come from the module's NAV-PVT timing:
+  the delay from an epoch to its message falls in bands about 20 ms apart, the fastest band
+  wanders by ±5 ms over tens of seconds, and about one message a minute comes 8–10 ms early.
+  The host's "fastest read of the last 5 s" then jumps, and the lock phase (time constant 30 s,
+  slew up to 50 ppm) takes each jump as an error of the receiver's clock.
+- **Decided by Denis (2027-01-01): the host clock only for now** (mode 2, set once by SISMO_web;
+  GPS samples still sent as mode 1, measured only, so RP-11's offset curve is kept). The sync
+  between nodes does not depend on the source, and the host clock's drift (22–25 ppm here) only
+  shifts node data against the GPS track over recordings of minutes (64 MB of flash per node).
+- **To check with the 4 nodes and the ZUBoard:** (1) the host's own clock steered slowly by GPS
+  in the backend, sent as GPS samples (a smooth input, like the PC clock); (3) the GNSS module's
+  PPS pin wired to the XIAO and captured on RTC1 (µs-level UTC; a relay protocol change). If
+  option 1 is kept, the lock limits above may need a look for its noise.
+
 ## 5. Node clock (node step 9, TS-3: starting values approved 2026-12-29)
 
 For the node, to propose in SISMO_node. The beacon pairs are exact, so the node handoff §11
