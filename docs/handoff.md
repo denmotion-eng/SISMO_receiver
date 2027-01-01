@@ -8,7 +8,8 @@ with a wire; real GPS and 4 nodes still to test); R7 done on one DK (scheduled s
 all; 4 nodes still to test); R8 done on one DK with node step 10a (bonding; relay
 protocol 4; 4 nodes still to test); node step 10b-3 (firmware update through the
 receiver) done on one DK, see after R8.
-Next: to be set by Denis (node step 10b-4, the network-core update, comes next on the node).**
+Node step 10b (MCUboot and signed updates, app and network core) is done.
+Next: to be set by Denis.**
 
 Handoff for Claude Code in VS Code. Read this file fully before writing any code.
 Companion repo: `C:\git\SISMO_node` (node firmware, steps 1–8 done). The node's
